@@ -23,6 +23,7 @@ cp "$src/tests/ui/presence.qml" "$fixture/tst_presence_ui.qml"
 cp "$src/tests/ui/dropdown.qml" "$fixture/tst_dropdown_ui.qml"
 cp "$src/tests/ui/activate.qml" "$fixture/tst_activate_ui.qml"
 cp "$src/tests/ui/settings.qml" "$fixture/tst_settings_ui.qml"
+cp "$src/tests/ui/permonitor.qml" "$fixture/tst_permonitor_ui.qml"
 runner=/usr/lib/qt6/bin/qmltestrunner
 command -v qmltestrunner6 >/dev/null 2>&1 && runner=qmltestrunner6
 [[ -n ${QMLTESTRUNNER:-} ]] && runner=$QMLTESTRUNNER   # pinned install (CI), see tests/run.sh

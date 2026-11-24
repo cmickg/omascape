@@ -3,7 +3,6 @@ import QtQuick
 import Quickshell
 import Quickshell.Wayland
 import Quickshell.Hyprland
-import Quickshell.Io
 import qs.Commons
 import qs.Ui
 import "logic.js" as Logic
@@ -120,43 +119,26 @@ Item {
         (0.299 * background.r + 0.587 * background.g + 0.114 * background.b) < 0.5
     // Badge chip: the card colour, nearly opaque, so the number reads over any preview.
     readonly property color badgeColor: Qt.rgba(background.r, background.g, background.b, 0.88)
-    // Matches the 1–0 keys; with Omarchy's per-monitor workspaces, the slot within the block.
-    function wsLabel(id) {
-        if (Logic.isScratchpad(id)) return "S"
-        var n = Logic.perMonitor(blockByMon) && id > 0 ? Logic.slotOf(id) : id
-        return n === 10 ? "0" : String(n)
-    }
-    // Omarchy 4.5+ per-monitor workspaces: connector -> block, from the state file Hyprland's
-    // default/hypr/monitor-workspaces.lua keeps (and the bar's own workspaces widget reads).
-    // Empty when the file is absent: global 1..N numbering, as before.
-    property var omarchyBlocks: ({})
-    // omarchyBlocks narrowed to the connected monitors; set by buildInput().
+    // ---- Workspace numbering (docs/specs/2026-11-24-workspace-mode-design.md) ----
+    // connector -> block for the connected monitors, or {} for global numbering: the one mode
+    // switch every site below reads. Decided by Logic.effectiveBlocks inside buildInput(), against
+    // the same compositor snapshot the layout is built from, so the two can never disagree.
     property var blockByMon: ({})
-    function readOmarchyBlocks(text) {
-        var next = {}, lines = String(text || "").split("\n")
-        for (var i = 0; i < lines.length; i++) {
-            var f = lines[i].split("\t")
-            if (f.length >= 3 && f[1] !== "") next[f[1]] = parseInt(f[0], 10)
-        }
-        omarchyBlocks = next
-    }
-    FileView {
-        path: (Quickshell.env("XDG_STATE_HOME") || Quickshell.env("HOME") + "/.local/state") + "/omarchy/monitor-workspaces"
-        watchChanges: true
-        onFileChanged: reload()
-        onLoaded: root.readOmarchyBlocks(text())
-        onLoadFailed: root.readOmarchyBlocks("")
-    }
-    // The id the 1 key reaches minus one: the focused monitor's block start in per-monitor mode.
+    // id -> true for a workspace sitting in another monitor's block (Logic.isGuest).
+    property var guestById: ({})
+    // Which workspace each monitor is showing, as of the last buildInput().
+    property var activeByMonitor: ({})
+    // Matches the 1–0 keys; in per-monitor mode, the slot within the block.
+    function wsLabel(id) { return Logic.workspaceLabel(id, blockByMon, guestById[id] === true) }
+    // The id the 1 key reaches, minus one.
     function digitBase() {
-        if (!Logic.perMonitor(blockByMon)) return 0
         var fm = Hyprland.focusedMonitor ? Hyprland.focusedMonitor.name : ""
-        return (fm in blockByMon) ? blockByMon[fm] * Logic.SLOTS : 0
+        return Logic.digitBase(blockByMon, fm, activeByMonitor[fm])
     }
-    // After moving a window to `id`, keep a just-created workspace on the monitor owning its block.
-    function homeWorkspace(id) {
-        var owner = Logic.ownerOf(id, blockByMon)
-        if (owner) Hyprland.dispatch(Logic.homeWorkspaceLua(id, owner))
+    // A drop's payload, wrapped so a workspace the drop creates lands on the monitor owning its
+    // block. Unchanged in global mode, for the scratchpad, and for a block nothing connected owns.
+    function homed(payload, id, after) {
+        return Logic.homedLua(payload, id, Logic.ownerOf(id, blockByMon), after)
     }
     // The card owns its radius: Style.cornerRadius mirrors Hyprland rounding, which may be 0.
     readonly property int boxRadius: 8
@@ -164,6 +146,7 @@ Item {
 
     OmascapeConfig { id: config }
     OmascapeLocks { id: locks }
+    OmascapeWorkspaces { id: omarchyWorkspaces }
     // "Reported once per open": a toggle attempted while the locks file is still unresolved
     // (never loaded, or stuck on a malformed file) is a no-op; without feedback the user just
     // sees Ctrl+L do nothing. Reset in open() so a later, working open() can warn again.
@@ -252,7 +235,7 @@ Item {
     function moveWorkspace(wsId, monitorName) {
         if (!Logic.validMonitorName(monitorName)) return
         clearPendingForWorkspace(wsId)
-        Hyprland.dispatch(Logic.workspaceMoveLua(wsId, monitorName))
+        Hyprland.dispatch(Logic.workspaceMoveLua(wsId, monitorName, Logic.perMonitor(blockByMon)))
         scheduleRebuild()
     }
     function swapWorkspace(wsId, monitorName) {
@@ -261,7 +244,7 @@ Item {
         if (!b || !Logic.validMonitorName(b.monitorName)) return
         if (monitorName === b.monitorName) return
         clearPendingForWorkspace(wsId)
-        Hyprland.dispatch(Logic.workspaceSwapLua(wsId, b.monitorName, monitorName))
+        Hyprland.dispatch(Logic.workspaceSwapLua(wsId, b.monitorName, monitorName, Logic.perMonitor(blockByMon)))
         scheduleRebuild()
     }
     Connections {
@@ -544,9 +527,14 @@ Item {
         // placeholder flags: without this, arming an empty workspace shows no badge, and a
         // formerly-armed workspace loses its badge the instant its last window closes and it
         // becomes a pad slot instead of a real record.
-        var bbm = {}
-        for (var bn in omarchyBlocks) if (monNames[bn] && isFinite(omarchyBlocks[bn])) bbm[bn] = omarchyBlocks[bn]
+        var bbm = Logic.effectiveBlocks(config.workspaceMode, omarchyWorkspaces.blocks, monNames,
+                                        { global: omarchyWorkspaces.global }, wss)
+        var guests = {}
+        for (var gi = 0; gi < wss.length; gi++)
+            if (Logic.isGuest(wss[gi].id, wss[gi].monitorName, bbm)) guests[wss[gi].id] = true
         root.blockByMon = bbm
+        root.guestById = guests
+        root.activeByMonitor = activeByMon
         var padded = Logic.padWorkspaces(wss, config.workspaces, focusedMonitorName, bbm)
         for (var pi = 0; pi < padded.length; pi++) {
             var pw = padded[pi]
@@ -649,6 +637,7 @@ Item {
     // that reaches the handler — but NOT by pointer movement, which changes nothing in select
     // mode. Click-to-select clears it too: selectTile and selectWorkspaceBox both zero it first.
     property int digitLatch: 0
+    property int digitLatchBase: 0      // digitBase() when the latch was armed
     // ---- Peek (docs/specs/2026-09-18-peek-design.md) --------------------------------------
     // The hold carries exactly three pieces of state and no more. `peeking` is "the key is down
     // and the hold is live"; `peekedKey` is the identity currently on screen, read by the
@@ -1443,9 +1432,8 @@ Item {
             tilesModel.set(i, { wx: dropX, wy: dropY, wsid: targetWs })
             break
         }
-        Hyprland.dispatch(Logic.tiledInsertLua(addr, targetWs,
-            { anchor: plan.anchor, side: plan.side, x: fallback.x, y: fallback.y }))
-        homeWorkspace(targetWs)
+        Hyprland.dispatch(homed(Logic.tiledInsertLua(addr, targetWs,
+            { anchor: plan.anchor, side: plan.side, x: fallback.x, y: fallback.y }), targetWs))
         return true
     }
     function submitDrop(addr, targetWs, dropX, dropY, px, py) {
@@ -1454,12 +1442,12 @@ Item {
         if (!box || !mon || !win) return
         if (box.placeholder) {                     // dispatch only: no optimistic row, no pending entry
             var ppos = win.floating ? Logic.dropToWindowPos(dropX, dropY, box, mon, params, win) : null
-            if (ppos) Hyprland.dispatch(Logic.floatingMoveLua(addr, targetWs, ppos))
+            if (ppos) Hyprland.dispatch(homed(Logic.floatingMoveLua(addr, targetWs, ppos), targetWs,
+                                              Logic.windowPositionLua(addr, ppos)))
             // A tiled source gets a plain move (no split side): a placeholder box shows no
             // tiles, so there is no anchor window to insert against.
-            else Hyprland.dispatch('hl.dsp.window.move({ workspace = "' + Logic.wsSelector(targetWs) +
-                                   '", follow = false, window = "address:' + addr + '" })')
-            homeWorkspace(targetWs)
+            else Hyprland.dispatch(homed('hl.dsp.window.move({ workspace = "' + Logic.wsSelector(targetWs) +
+                                         '", follow = false, window = "address:' + addr + '" })', targetWs))
             scheduleRebuild()
             return
         }
@@ -1494,10 +1482,10 @@ Item {
         }
         // Floating: transfer + exact position in one compositor-side chunk (nothing here has to
         // outlive the overlay to finish it). Grouped tiled windows only change workspace.
-        if (pos) Hyprland.dispatch(Logic.floatingMoveLua(addr, targetWs, pos))
-        else Hyprland.dispatch('hl.dsp.window.move({ workspace = "' + Logic.wsSelector(targetWs) +
-                               '", follow = false, window = "address:' + addr + '" })')
-        homeWorkspace(targetWs)
+        if (pos) Hyprland.dispatch(homed(Logic.floatingMoveLua(addr, targetWs, pos), targetWs,
+                                          Logic.windowPositionLua(addr, pos)))
+        else Hyprland.dispatch(homed('hl.dsp.window.move({ workspace = "' + Logic.wsSelector(targetWs) +
+                                     '", follow = false, window = "address:' + addr + '" })', targetWs))
         scheduleRebuild()
         reconcileTimer.restart()
     }
@@ -1811,8 +1799,9 @@ Item {
         if (!Logic.hasWs(id)) return
         if (Logic.isScratchpad(id)) { Hyprland.dispatch(Logic.scratchpadShowLua()); root.close(); return }
         var owner = Logic.ownerOf(id, blockByMon)
-        // Omarchy's own focus brings the workspace to the monitor that owns it, or creates it there.
-        if (owner) Hyprland.dispatch('o.workspaces.focus(' + Logic.slotOf(id) + ', ' + JSON.stringify(owner) + ')')
+        // Per-monitor: a workspace Hyprland has not created yet must open on the monitor owning
+        // its block (Logic.jumpLua). One that exists is focused where it is, in either mode.
+        if (owner) Hyprland.dispatch(Logic.jumpLua(id, owner))
         else Hyprland.dispatch('hl.dsp.focus({ workspace = "' + id + '" })')
         root.close()
     }
@@ -1831,6 +1820,7 @@ Item {
         else root.entranceOpen = 1
         lockUnresolvedNotified = false; lockInvalidNotified = false; configInvalidNotified = false
         lockInstall(); lockSync(); locks.refresh()
+        omarchyWorkspaces.refresh()                 // its watches cannot be relied on: see refresh()
         resetFind(); setCursor(""); menuDismiss(); menuDismissKey = 0; cancelCloseAllConfirm()
         // Belt-and-braces, same as menuDismissKey just above: close() already clears this, but a
         // fresh summon must never inherit a held-key swallow from whatever the previous session's
@@ -2003,7 +1993,15 @@ Item {
     Connections {
         target: config
         function onWorkspacesChanged() { if (root.opened) root.rebuild() }
+        function onWorkspaceModeChanged() { root.digitLatch = 0; if (root.opened) root.rebuild() }
         function onActivateChanged() { root.digitLatch = 0 }
+    }
+    // Omarchy rewrote its block registry (a monitor came or went) or a numbering toggle flipped:
+    // labels, wells and the digit keys all hang off it, and nothing else would rebuild — the
+    // compositor events that follow a hotplug can land before the file does.
+    Connections {
+        target: omarchyWorkspaces
+        function onChanged() { root.digitLatch = 0; if (root.opened) root.rebuild() }
     }
 
     // Share-time reminder frame: one per screen, four strips each (LockFrame.qml). Lives outside
@@ -2467,7 +2465,13 @@ Item {
                                 root.jump((e.key === Qt.Key_0 ? 10 : e.key - Qt.Key_0) + root.digitBase())
                                 return
                             }
-                            var d = Logic.digitActivate(e.key, latch, root.boxes, rep, root.digitBase())
+                            // The latch is a KEY, and a key only means the same workspace while
+                            // the same monitor has focus: "2" then focus crossing screens then "2"
+                            // must select the other screen's 2, not enter it unseen.
+                            var base = root.digitBase()
+                            if (base !== root.digitLatchBase) latch = 0
+                            root.digitLatchBase = base
+                            var d = Logic.digitActivate(e.key, latch, root.boxes, rep, base)
                             root.digitLatch = d.latch      // an auto-repeat hands `latch` back
                             if (d.action === "none") return
                             root.setCursor("")

@@ -151,6 +151,20 @@ blanking survives, and the reminder frame and SUPER+TAB return on re-enable. See
 Further afield, `docs/roadmap-v3-ideas.md` holds the research-backed v3 wishlist, including an
 "explicitly avoid" list of other overviews' scars.
 
+### 18. Global and per-monitor workspace numbering — built (2026-11-24), per-monitor unverified on hardware
+
+Spec: `docs/specs/2026-11-24-workspace-mode-design.md`; decision: ADR-0012. Omascape follows
+Omarchy 4.5's per-monitor workspaces or the old global 1–10, detected (`workspaceMode: "auto"`)
+or set outright. Open:
+
+- **Hardware check in per-monitor mode** — the four items under "What is not verified" in the
+  spec. The maintainer's desktop runs global workspaces, so this needs a per-monitor machine.
+- **Locks do not follow renumbering.** A lock is a window rule on a workspace id; Omarchy's
+  reconcile (hotplug, and Move/Swap in per-monitor mode) renumbers workspaces and leaves the rule
+  behind. Predates this work on any 4.5 desktop.
+- **Read Omarchy's own mode signal** once a toggle is merged upstream (omacom/omarchy#16213,
+  #17868, #18031 are open); `auto` already honours both proposed files.
+
 ## Maintenance gotchas (verified in-session)
 - **Editing `Overview.qml` requires `omarchy restart shell`** — `omarchy-shell shell
   rescanPlugins` reloads the registry but NOT the live QML component.

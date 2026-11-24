@@ -21,7 +21,7 @@ instantiates nine. The dependency graph is a DAG three deep at its worst:
 ```
 Overview ──> ContextMenu ──> SoftShadow
          ──> PeekLayer ──> WindowTile ──> SoftShadow
-         ──> FindBar, HintCap, LockFrame, OmascapeConfig, OmascapeLocks, SoftShadow, WindowTile
+         ──> FindBar, HintCap, LockFrame, OmascapeConfig, OmascapeLocks, OmascapeWorkspaces, SoftShadow, WindowTile
 ```
 
 **No leaf reaches back up.** Grepping the seven leaf components for `Overview.` finds seven hits
@@ -69,6 +69,7 @@ compositor. See [[languages/lua/chunk-authoring]] and
 | --- | --- | --- |
 | User settings | `OmascapeConfig.qml` | `~/.config/omarchy/omascape.json`, read-only, watched |
 | Armed workspaces | `OmascapeLocks.qml` | `~/.config/omarchy/omascape-locks.json`, atomic write |
+| Workspace numbering | `OmascapeWorkspaces.qml` | Omarchy's block registry and toggle files under `~/.local/state/omarchy/`, read-only, watched and re-read on open (see [[adrs/0012-workspace-numbering-mode]]) |
 | Share-active flag | compositor-side observer | `$XDG_RUNTIME_DIR/omascape/share-state` |
 | Everything else | `Overview.qml` | in-memory, lost on shell restart |
 

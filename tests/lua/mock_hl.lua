@@ -252,6 +252,14 @@ function M.new(opts)
       if a.workspace then
         local n = tonumber(a.workspace)
         local from = w.workspace
+        -- A move onto a workspace the compositor does not have CREATES it, on a monitor of the
+        -- compositor's choosing. Opt-in (`hl.__create_on = "<monitor>"`), because every other
+        -- case here predates workspaces having an identity at all: get_workspace answers a
+        -- placeholder table with no `id` for one that was never seeded.
+        if n and hl.__create_on and not hl.__workspaces[tostring(n)] then
+          hl.__workspaces[tostring(n)] = { id = n, monitor = { name = hl.__create_on },
+                                           fullscreen_window = nil, fullscreen_mode = 0 }
+        end
         w.workspace = n and { id = n } or { id = -99, name = a.workspace }
         -- `follow = false` leaves the user where they are, and the compositor hands focus to
         -- another window on the workspace the moved one just left — nil when there is none
@@ -287,6 +295,8 @@ function M.new(opts)
       -- Ownership only: which workspace each monitor then SHOWS is the compositor's business
       -- (moveWorkspaceToMonitor, 0.56.2) and is asserted on the nested rig, not here.
       hl.__moved[#hl.__moved + 1] = { workspace = a.workspace, monitor = a.monitor }
+      local moved = hl.__workspaces[tostring(a.workspace)]
+      if moved then moved.monitor = { name = a.monitor } end
       -- Stand-in for the real compositor's cursor warp to the destination monitor's centre
       -- (moveWorkspaceToMonitor, 0.56.2 — no noWarpCursor from Lua): a fixed, clearly-not-the-
       -- fixture's-starting-position value, so a chunk that captures the cursor position AFTER

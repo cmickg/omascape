@@ -46,10 +46,12 @@ you, are under [Install](#install).
   monitor's group sits on a faint accent backdrop. Undocked collapses to a single flush group.
 - **Always 1–0.** Workspaces `1`..`10` are always shown, even ones Hyprland has not created yet,
   so every number key has a visible target (`workspaces` in the config, `0` to turn it off).
-- **Per-monitor workspaces.** On Omarchy 4.5+, where every monitor has its own workspaces 1–10
-  (Hyprland ids 1–10, 11–20, …), each group is labelled 1–10, padded with its own empty slots,
-  and the digit keys reach the focused monitor's workspaces. Read from Omarchy's
-  `~/.local/state/omarchy/monitor-workspaces`; without it numbering stays global.
+- **Global or per-monitor workspaces.** Omarchy 4.5 gives every monitor its own workspaces 1–10
+  (Hyprland ids 1–10, 11–20, …). Omascape follows whichever numbering your desktop uses: with
+  per-monitor workspaces each group is labelled 1–0, padded with its own empty slots, and the
+  digit keys reach the focused monitor's workspaces; with global workspaces nothing changes. It
+  is detected automatically and can be set outright (`workspaceMode`, under
+  [Configuration](#configuration)).
 - **Fast selection.** Number keys jump (`1`–`9`, `0` = 10), `Tab`/`Shift+Tab` step through the
   workspaces (the Cmd+Tab / Alt+Tab habit, so bind the overview to `SUPER+TAB` and it all stays
   under one hand), the arrow keys step through the windows on the selected one, and `Enter`
@@ -314,6 +316,9 @@ what it writes itself, and the one file Omarchy writes on its behalf:
   Omascape itself never reads or writes the button's position.
 - `~/.config/omarchy/omascape.json` — **read only**, never created. Your optional settings (see
   Configuration).
+- `~/.local/state/omarchy/` — **read only**: Omarchy's workspace block registry
+  (`monitors/workspaces`, `monitor-workspaces`) and the two files that would say per-monitor
+  workspaces are switched off (`toggles/no-monitor-workspaces`, `monitors/global-workspaces`).
 - `~/.config/omarchy/omascape-locks.json` — written when you arm or disarm a workspace with
   `Ctrl+L`. Holds the set of armed workspaces so it survives a shell restart.
 - `$XDG_RUNTIME_DIR/omascape/share-state` — a one-character file (`0` or `1`) the compositor-side
@@ -362,6 +367,7 @@ Optional user settings live in `~/.config/omarchy/omascape.json` (watched; edits
   "hint": true,
   "workspaces": 10,
   "activate": "enter",
+  "workspaceMode": "auto",
   "motion": "auto",
   "anchor": "center",
   "lockBorder": "rgb(ff4444)",
@@ -384,6 +390,17 @@ Optional user settings live in `~/.config/omarchy/omascape.json` (watched; edits
   targeting entirely: hovering a tile lifts it but changes nothing, so `Ctrl+W` closes the
   selected window rather than the hovered one. With `workspaces: 0`, a digit whose workspace has
   no box does nothing at all.
+- `workspaceMode` — how workspaces are numbered. `"auto"` (default) follows your desktop:
+  per-monitor when Omarchy's block registry (`~/.local/state/omarchy/monitors/workspaces`, or
+  `~/.local/state/omarchy/monitor-workspaces` on 4.5.0) names a connected monitor, nothing has
+  switched per-monitor workspaces off, and your occupied workspaces actually sit in their
+  monitors' blocks; global otherwise. That last check is what keeps a desktop running the old
+  global 1–10 on Omarchy 4.5 reading as global. Set `"global"` or `"per-monitor"` to say so
+  outright if auto reads your setup wrongly. In per-monitor mode `workspaces` is counted per
+  monitor (at most 10), a workspace sitting in another monitor's block is labelled with its full
+  id, and the context menu's Move and Swap hand the result to Omarchy to renumber, as its own
+  `SUPER+SHIFT+ALT+arrow` does. Omascape never moves a workspace that already exists to another
+  screen on its own: jumping to one focuses it where it is.
 - `motion` — `"auto"` (default) animates only when Hyprland's `animations:enabled` is on;
   `"full"` always animates; `"off"` never does (every duration is 0).
 - `anchor` — where the picker sits. `"center"` (default) floats it in the middle of the screen.
@@ -508,6 +525,7 @@ and open pull requests against it.
 | `LockFrame.qml`     | The share-time reminder frame around a monitor with an armed workspace. |
 | `OmascapeConfig.qml` | Reads and watches `~/.config/omarchy/omascape.json`.                     |
 | `OmascapeLocks.qml`  | Armed-workspace state, the share observer and the runtime rules.        |
+| `OmascapeWorkspaces.qml` | Reads Omarchy's workspace-numbering state (read only).             |
 | `SoftShadow.qml`    | Shadow under floating tiles.                                            |
 | `logic.js`          | Pure logic: geometry, reconcile, Lua chunk generation. Unit-tested.     |
 | `tests/`            | Tier 1 logic + UI tests (`mise run test`), Lua chunk suite, integration. |

@@ -207,6 +207,159 @@ TestCase {
         compare(Logic.ownerOf(13, {}), "")                    // global numbering
         compare(Logic.ownerOf(Logic.SCRATCHPAD_ID, blocks), "")
         verify(Logic.perMonitor(blocks)); verify(!Logic.perMonitor({})); verify(!Logic.perMonitor(null))
+        // The block boundary: 10 and 20 are the LAST slot of their block, not the first of the next.
+        compare(Logic.blockOf(10), 0); compare(Logic.blockOf(11), 1); compare(Logic.blockOf(20), 1)
+        compare(Logic.ownerOf(10, blocks), "eDP-1"); compare(Logic.ownerOf(20, blocks), "HDMI-A-1")
+        compare(Logic.slotOf(20), 10)
+    }
+
+    // A real id is never padded a second time: the count is exact, not merely deduplicated by id.
+    function test_pad_workspaces_per_monitor_never_duplicates_a_real_id() {
+        var blocks = { "eDP-1": 0, "HDMI-A-1": 1 }
+        var real = [{id:1,monitorName:"eDP-1",occupied:true}, {id:12,monitorName:"HDMI-A-1",occupied:true}]
+        compare(Logic.padWorkspaces(real, 3, "eDP-1", blocks).length, 6)
+        // A guest (13 sitting on eDP-1) still exists once: its owner gets no second well for it.
+        var guest = [{id:13,monitorName:"eDP-1",occupied:true}]
+        var padded = Logic.padWorkspaces(guest, 3, "eDP-1", blocks), n13 = 0
+        for (var i = 0; i < padded.length; i++) if (padded[i].id === 13) n13++
+        compare(n13, 1); compare(padded.length, 6)
+    }
+
+    // Omarchy's registry: `block<TAB>connector<TAB>identity`, connector empty while unplugged.
+    function test_parse_blocks() {
+        var text = "0\teDP-1\tBOE NE153QDM-NZ2\n1\tHDMI-A-1\tSamsung LC27G5xT HK7W\n2\t\tFALLBACK\n"
+        var b = Logic.parseBlocks(text)
+        compare(Object.keys(b).sort(), ["HDMI-A-1", "eDP-1"])
+        compare(b["eDP-1"], 0); compare(b["HDMI-A-1"], 1)
+        compare(Object.keys(Logic.parseBlocks("")).length, 0)
+        compare(Object.keys(Logic.parseBlocks(null)).length, 0)
+        compare(Logic.parseBlocks("1\tDP-1\tA\r\n")["DP-1"], 1, "CRLF")
+        compare(Logic.parseBlocks("3\tDP-2\tMaker\tModel\tSerial")["DP-2"], 3, "tabs inside the identity")
+        // As strict as the Lua that writes it: parseInt would have taken every one of these.
+        var bad = Logic.parseBlocks("-1\tA\tx\n1abc\tB\tx\n1.5\tC\tx\n 2\tD\tx\n0x1\tE\tx\n\tF\tx\n1\tG\n")
+        compare(Object.keys(bad).length, 0)
+    }
+
+    // ---- the mode decision (docs/specs/2026-11-24-workspace-mode-design.md) ----
+    readonly property var twoBlocks: ({ "eDP-1": 0, "HDMI-A-1": 1 })
+    readonly property var twoMons: ({ "eDP-1": true, "HDMI-A-1": true })
+    function wsOn(id, mon, occupied) { return { id: id, monitorName: mon, occupied: occupied !== false } }
+
+    function test_effective_blocks_follows_omarchy_per_monitor() {
+        var wss = [wsOn(1, "eDP-1"), wsOn(3, "eDP-1"), wsOn(11, "HDMI-A-1"), wsOn(12, "HDMI-A-1")]
+        var b = Logic.effectiveBlocks("auto", twoBlocks, twoMons, { global: false }, wss)
+        compare(b["eDP-1"], 0); compare(b["HDMI-A-1"], 1)
+        // Narrowed to what is plugged in: the registry remembers every monitor ever seen.
+        var one = Logic.effectiveBlocks("auto", { "eDP-1": 0, "DP-9": 4 }, { "eDP-1": true }, {}, [])
+        compare(Object.keys(one), ["eDP-1"])
+        // No workspaces at all (a fresh session) is still per-monitor.
+        verify(Logic.perMonitor(Logic.effectiveBlocks("auto", twoBlocks, twoMons, {}, [])))
+    }
+
+    // The maintainer's desktop, and anyone else's running global workspaces on Omarchy 4.5: the
+    // registry exists and names both screens, but 1-5 are pinned to the SECOND one. Read as
+    // per-monitor, omascape padded ten phantom wells onto that screen, sent its digit keys to
+    // 11-20 and dragged workspace 1 to the laptop on a click. Distinguishes: any detection that
+    // trusts the registry alone.
+    function test_effective_blocks_reads_a_global_layout_as_global() {
+        var wss = [wsOn(1, "HDMI-A-1"), wsOn(2, "HDMI-A-1"), wsOn(3, "HDMI-A-1"),
+                   wsOn(8, "eDP-1"), wsOn(9, "eDP-1"), wsOn(10, "eDP-1")]
+        verify(!Logic.perMonitor(Logic.effectiveBlocks("auto", twoBlocks, twoMons, { global: false }, wss)))
+        // One misplaced occupied workspace is enough...
+        verify(!Logic.perMonitor(Logic.effectiveBlocks("auto", twoBlocks, twoMons, {}, [wsOn(1, "HDMI-A-1")])))
+        // ...an EMPTY one is not: Hyprland parks a monitor on any free number.
+        verify(Logic.perMonitor(Logic.effectiveBlocks("auto", twoBlocks, twoMons, {}, [wsOn(1, "HDMI-A-1", false)])))
+        // ...nor one whose block nobody connected owns (its monitor is unplugged: a real guest).
+        verify(Logic.perMonitor(Logic.effectiveBlocks("auto", twoBlocks, twoMons, {}, [wsOn(23, "eDP-1")])))
+        // ...nor one on a monitor the registry does not name yet (just plugged in).
+        var three = { "eDP-1": true, "HDMI-A-1": true, "DP-3": true }
+        verify(Logic.perMonitor(Logic.effectiveBlocks("auto", twoBlocks, three, {}, [wsOn(1, "DP-3")])))
+        // Specials and synthetic wells are not evidence of anything.
+        verify(Logic.perMonitor(Logic.effectiveBlocks("auto", twoBlocks, twoMons, {},
+            [wsOn(Logic.SCRATCHPAD_ID, "HDMI-A-1"), { id: 2, monitorName: "HDMI-A-1", occupied: true, synthetic: true }])))
+    }
+
+    function test_effective_blocks_honours_an_upstream_global_signal() {
+        var wss = [wsOn(1, "eDP-1"), wsOn(11, "HDMI-A-1")]
+        verify(!Logic.perMonitor(Logic.effectiveBlocks("auto", twoBlocks, twoMons, { global: true }, wss)))
+    }
+
+    function test_effective_blocks_explicit_setting_wins() {
+        var globalLooking = [wsOn(1, "HDMI-A-1"), wsOn(8, "eDP-1")]
+        verify(!Logic.perMonitor(Logic.effectiveBlocks("global", twoBlocks, twoMons, { global: false },
+                                                       [wsOn(1, "eDP-1"), wsOn(11, "HDMI-A-1")])))
+        // "per-monitor" overrides both the signal and the layout check (a full block leaves a
+        // legitimate guest behind, which the check cannot tell from a global layout)...
+        verify(Logic.perMonitor(Logic.effectiveBlocks("per-monitor", twoBlocks, twoMons, { global: true }, globalLooking)))
+        // ...but cannot number by a registry that is not there.
+        verify(!Logic.perMonitor(Logic.effectiveBlocks("per-monitor", {}, twoMons, {}, [])))
+        verify(!Logic.perMonitor(Logic.effectiveBlocks("per-monitor", { "DP-9": 2 }, twoMons, {}, [])))
+        // An unknown setting is auto, not a third behaviour.
+        verify(!Logic.perMonitor(Logic.effectiveBlocks("nonsense", twoBlocks, twoMons, {}, globalLooking)))
+    }
+
+    function test_workspace_mode_config_key() {
+        compare(Logic.parseConfig('').workspaceMode, "auto")
+        compare(Logic.parseConfig('{"workspaceMode": "global"}').workspaceMode, "global")
+        compare(Logic.parseConfig('{"workspaceMode": "per-monitor"}').workspaceMode, "per-monitor")
+        compare(Logic.parseConfig('{"workspaceMode": "permonitor"}').workspaceMode, "auto", "a typo must not flip the numbering")
+        compare(Logic.parseConfig('{"workspaceMode": true}').workspaceMode, "auto")
+        compare(Logic.nextSettingValue("workspaceMode", "auto", 1), "global")
+        compare(Logic.nextSettingValue("workspaceMode", "per-monitor", 1), "auto", "enums wrap")
+    }
+
+    function test_guest_and_labels() {
+        verify(Logic.isGuest(13, "eDP-1", twoBlocks)); verify(!Logic.isGuest(13, "HDMI-A-1", twoBlocks))
+        verify(Logic.isGuest(23, "eDP-1", twoBlocks), "an unplugged monitor's workspace is a guest too")
+        verify(!Logic.isGuest(13, "DP-3", twoBlocks), "a monitor with no block of its own has no guests")
+        verify(!Logic.isGuest(13, "eDP-1", {})); verify(!Logic.isGuest(Logic.SCRATCHPAD_ID, "eDP-1", twoBlocks))
+        // Global: the id, with 10 on the 0 key.
+        compare(Logic.workspaceLabel(3, {}, false), "3"); compare(Logic.workspaceLabel(10, {}, false), "0")
+        compare(Logic.workspaceLabel(13, {}, false), "13")
+        // Per-monitor: the slot. A guest keeps its id, or its host would show two boxes reading "3".
+        compare(Logic.workspaceLabel(13, twoBlocks, false), "3"); compare(Logic.workspaceLabel(20, twoBlocks, false), "0")
+        compare(Logic.workspaceLabel(13, twoBlocks, true), "13")
+        compare(Logic.workspaceLabel(Logic.SCRATCHPAD_ID, twoBlocks, false), "S")
+        compare(Logic.workspaceLabel(Logic.SCRATCHPAD_ID, {}, false), "S")
+    }
+
+    function test_digit_base() {
+        compare(Logic.digitBase({}, "HDMI-A-1", 13), 0, "global")
+        compare(Logic.digitBase(twoBlocks, "eDP-1", 3), 0)
+        compare(Logic.digitBase(twoBlocks, "HDMI-A-1", 13), 10)
+        // A monitor the registry does not name yet: its own block, read off what it is showing --
+        // never block 0, which is another screen's.
+        compare(Logic.digitBase(twoBlocks, "DP-3", 24), 20)
+        compare(Logic.digitBase(twoBlocks, "DP-3", -1), 0); compare(Logic.digitBase(twoBlocks, "DP-3", undefined), 0)
+        compare(Logic.digitBase(twoBlocks, "", 5), 0)
+    }
+
+    // Per-monitor chunk builders: what they refuse to wrap, and that each obeys ADR-0002 as text.
+    function test_per_monitor_chunks() {
+        var move = 'hl.dsp.window.move({ workspace = "12", follow = false, window = "address:0xabc" })'
+        compare(Logic.homedLua(move, 12, "", undefined), move, "global: the payload, untouched")
+        compare(Logic.homedLua(move, Logic.SCRATCHPAD_ID, "HDMI-A-1"), move, "a special is never homed")
+        compare(Logic.homedLua(move, 12, 'x" }) os.execute("id'), move, "an unsafe monitor name is never interpolated")
+        var chunks = [Logic.homedLua(move, 12, "HDMI-A-1"),
+                      Logic.homedLua(Logic.floatingMoveLua("0xabc", 12, { x: 1, y: 2 }), 12, "HDMI-A-1",
+                                     Logic.windowPositionLua("0xabc", { x: 1, y: 2 })),
+                      Logic.jumpLua(12, "HDMI-A-1")]
+        for (var i = 0; i < chunks.length; i++) {
+            var c = chunks[i]
+            verify(c.indexOf("\n") < 0, "chunk " + i + " is one line")
+            var guard = c.indexOf('local function run(d)')
+            verify(guard >= 0 && guard < c.indexOf('pcall(function()'), "chunk " + i + " defines run() before its first pcall")
+            verify(c.indexOf('if not ok then') > 0, "chunk " + i + " reports")
+        }
+        // The outer span of a homed chunk dispatches through run(); only the cursor restore is raw.
+        var outer = chunks[0].substring(chunks[0].indexOf('local ok, err = pcall('), chunks[0].indexOf('if not ok then'))
+        verify(outer.indexOf('hl.dispatch(') < 0)
+        verify(Logic.jumpLua(12, 'bad name').indexOf('monitor') < 0, "no owner, no monitor focus")
+        // Move/Swap reconcile only when asked, and only after a move that worked.
+        verify(Logic.workspaceMoveLua(3, "HDMI-A-1").indexOf('reconcile') < 0)
+        verify(Logic.workspaceMoveLua(3, "HDMI-A-1", true).indexOf('if ok then if o and o.workspaces') > 0)
+        verify(Logic.workspaceSwapLua(1, "eDP-1", "HDMI-A-1").indexOf('reconcile') < 0)
+        verify(Logic.workspaceSwapLua(1, "eDP-1", "HDMI-A-1", true).indexOf('if ok then if o and o.workspaces') > 0)
     }
 
     function test_padded_layout_is_focus_invariant() {

@@ -155,9 +155,11 @@ function recoverSlot(R, others, P) {
 // created on jump or drop; the next rebuild then shows the truth. Synthesized entries carry
 // `synthetic: true` so ordering can ignore them. `count` <= 0 disables padding. Returns a new
 // array; input untouched.
-// Omarchy 4.5+ per-monitor workspaces (default/hypr/monitor-workspaces.lua): each monitor owns
-// a block of SLOTS ids — block 0 is 1-10, block 1 is 11-20 — and shows them as 1-10. `blockByMon`
-// maps connector -> block for the connected monitors; empty or absent means global numbering.
+// ---- Omarchy per-monitor workspaces (docs/specs/2026-11-24-workspace-mode-design.md) ----
+// Omarchy 4.5+ (default/hypr/monitor-workspaces.lua) gives each monitor a block of SLOTS ids —
+// block 0 is 1-10, block 1 is 11-20 — and shows them as 1-10. Hyprland's ids stay global.
+// `blockByMon` maps connector -> block for the connected monitors and is the ONE mode switch
+// everything below reads: empty or absent means global numbering (see effectiveBlocks).
 var SLOTS = 10
 function blockOf(id) { return Math.floor((id - 1) / SLOTS) }
 function slotOf(id) { return (id - 1) % SLOTS + 1 }
@@ -172,6 +174,83 @@ function ownerOf(id, blockByMon) {
     var b = blockOf(id)
     for (var k in blockByMon) if (blockByMon.hasOwnProperty(k) && blockByMon[k] === b) return k
     return ""
+}
+
+// Omarchy's block registry: one line per monitor ever seen, `block<TAB>connector<TAB>identity`,
+// the connector empty while that monitor is unplugged. Returns connector -> block. Strict like
+// the Lua that writes it (`^(%d+)\t([^\t]*)\t(.+)$`): parseInt would accept "-1" or "1abc" and
+// hand back a block nothing owns. A registry is NOT a mode — the file exists, and names the
+// connected monitors, on a machine running global workspaces too (effectiveBlocks).
+var BLOCK_LINE_RE = /^(\d+)\t([^\t]*)\t(.+)$/
+function parseBlocks(text) {
+    var out = {}, lines = String(text === undefined || text === null ? "" : text).split("\n")
+    for (var i = 0; i < lines.length; i++) {
+        var m = BLOCK_LINE_RE.exec(lines[i].replace(/\r$/, ""))
+        if (!m || m[2] === "") continue
+        out[m[2]] = parseInt(m[1], 10)
+    }
+    return out
+}
+
+// The blocks omascape acts on, or {} for global numbering. `setting` is the `workspaceMode`
+// config key, `blocks` the parsed registry, `connected` a name -> true map of real monitors,
+// `signals.global` whether Omarchy (or a toggle plugin) says per-monitor workspaces are off, and
+// `workspaces` the compositor's own list ({ id, monitorName, occupied }).
+//
+// Omarchy 4.5.0 has no switch and so nothing to read the mode from; the registry exists either
+// way. So "auto" needs every sign to agree, and the last one is the compositor itself: an
+// OCCUPIED workspace sitting on one connected monitor while its block belongs to ANOTHER
+// connected monitor cannot happen under Omarchy's reconcile (it renumbers or sends it home), and
+// is exactly what a global layout pinned by workspace rules looks like — 1-5 on the second
+// screen. Empty workspaces do not count: Hyprland parks a monitor on any free number.
+// "per-monitor" skips the signs (a full block can leave a legitimate guest behind and trip the
+// check), "global" skips everything. No registry line for a connected monitor means there is
+// nothing to number by, whatever the setting says.
+function effectiveBlocks(setting, blocks, connected, signals, workspaces) {
+    var out = {}, any = false
+    if (setting === "global") return out
+    for (var name in blocks) {
+        if (!blocks.hasOwnProperty(name) || !connected || !connected[name]) continue
+        if (!isFinite(blocks[name]) || blocks[name] < 0) continue
+        out[name] = blocks[name]; any = true
+    }
+    if (!any || setting === "per-monitor") return out
+    if (signals && signals.global) return {}
+    var list = workspaces || []
+    for (var i = 0; i < list.length; i++) {
+        var w = list[i]
+        if (!w || !(w.id > 0) || w.synthetic || !w.occupied) continue
+        if (!out.hasOwnProperty(w.monitorName)) continue
+        var owner = ownerOf(w.id, out)
+        if (owner && owner !== w.monitorName) return {}
+    }
+    return out
+}
+
+// A workspace on a monitor that has a block of its own, in some OTHER block: one Omarchy left
+// behind because the block was full, or whose own monitor is unplugged. It keeps its global id
+// as its label — its slot number would duplicate the label of the host's own workspace.
+function isGuest(id, monitorName, blockByMon) {
+    if (!perMonitor(blockByMon) || !(id > 0)) return false
+    if (!blockByMon.hasOwnProperty(monitorName)) return false
+    return blockOf(id) !== blockByMon[monitorName]
+}
+
+// What the badge says. The 1-0 keys in global mode; the slot within the block in per-monitor
+// mode, except for a guest (above). `guest` is isGuest() for the box's own monitor.
+function workspaceLabel(id, blockByMon, guest) {
+    if (isScratchpad(id)) return "S"
+    var n = (perMonitor(blockByMon) && id > 0 && !guest) ? slotOf(id) : id
+    return n === 10 ? "0" : String(n)
+}
+
+// The id the `1` key reaches, minus one. The focused monitor's block start; for a monitor the
+// registry does not name yet (just plugged in), the block of the workspace it is showing — the
+// stock bar's own fallback — rather than block 0, which is some other screen.
+function digitBase(blockByMon, focusedMonitorName, activeWsId) {
+    if (!perMonitor(blockByMon)) return 0
+    if (blockByMon.hasOwnProperty(focusedMonitorName)) return blockByMon[focusedMonitorName] * SLOTS
+    return activeWsId > 0 ? blockOf(activeWsId) * SLOTS : 0
 }
 
 function padWorkspaces(workspaces, count, focusedMonitorName, blockByMon) {
@@ -999,7 +1078,8 @@ function floatingMoveLua(addr, targetWs, pos) {
 // workspace, takes monitor focus with it and WARPS THE CURSOR to the destination's centre (the Lua
 // dispatcher exposes no noWarpCursor). The chunk warps the cursor back so the pointer never leaves
 // the overview's screen. Focus is deliberately not restored — the compositor's outcome stands.
-function workspaceMoveLua(wsId, monitorName) {
+// `reconcile` (per-monitor mode only) hands the result to Omarchy afterwards — see reconcileLua.
+function workspaceMoveLua(wsId, monitorName, reconcile) {
     var ws = wsSelector(wsId)
     return (
         'function()\n' +
@@ -1009,6 +1089,7 @@ function workspaceMoveLua(wsId, monitorName) {
         '    run(hl.dsp.workspace.move({ monitor = "' + monitorName + '", workspace = "' + ws + '" }))\n' +
         '  end)\n' +
         '  ' + reportLua('move workspace') + '\n' +
+        (reconcile ? '  if ok then ' + reconcileLua() + ' end\n' : '') +
         '  ' + restoreCursorLua('cur') + '\n' +
         'end'
     ).replace(/\n\s*/g, ' ')
@@ -1020,7 +1101,7 @@ function workspaceMoveLua(wsId, monitorName) {
 // may have switched workspaces since the last rebuild — so the chunk verifies the identity first
 // and refuses rather than swapping a workspace the user never chose. One dispatcher, so the swap
 // itself can never half-apply.
-function workspaceSwapLua(wsId, monitorA, monitorB) {
+function workspaceSwapLua(wsId, monitorA, monitorB, reconcile) {
     var ws = wsSelector(wsId)
     return (
         'function()\n' +
@@ -1034,6 +1115,7 @@ function workspaceSwapLua(wsId, monitorA, monitorB) {
         '    run(hl.dsp.workspace.swap_monitors({ monitor1 = "' + monitorA + '", monitor2 = "' + monitorB + '" }))\n' +
         '  end)\n' +
         '  ' + reportLua('swap workspaces') + '\n' +
+        (reconcile ? '  if ok then ' + reconcileLua() + ' end\n' : '') +
         '  ' + restoreCursorLua('cur') + '\n' +
         'end'
     ).replace(/\n\s*/g, ' ')
@@ -1306,11 +1388,12 @@ function shellBarTransparent(raw) {
 // change from here.
 var SETTING_LABELS = {
     anchor: "anchor", activate: "activate", scrim: "scrim", hint: "hints",
-    motion: "motion", workspaces: "workspaces", lockBorderSize: "lock frame",
+    motion: "motion", workspaces: "workspaces", workspaceMode: "numbering",
+    lockBorderSize: "lock frame",
     lockBorder: "lock colour"
 }
 var SETTING_ORDER = ["anchor", "activate", "scrim", "hint", "motion",
-                     "workspaces", "lockBorderSize", "lockBorder"]
+                     "workspaces", "workspaceMode", "lockBorderSize", "lockBorder"]
 // One sentence per setting, shown under the selection. The panel is the only place most users
 // ever meet these key names, and several of them do not explain themselves -- "lock frame" was
 // unreadable to the author of the feature on first sight. Every key in SETTING_ORDER must have
@@ -1321,7 +1404,8 @@ var SETTING_HELP = {
     scrim: "dim the desktop behind the picker",
     hint: "show the key hints under the grid",
     motion: "animations; auto follows Hyprland's own animation setting",
-    workspaces: "always show ids 1-N, empty ones included; 0 shows only the ones that exist",
+    workspaces: "always show workspaces 1-N, empty ones included; 0 shows only the ones that exist",
+    workspaceMode: "auto follows Omarchy; global is one 1-10 for all screens, per-monitor a 1-10 for each",
     lockBorderSize: "thickness in px of the frame marking a shared workspace; 0 turns it off",
     lockBorder: "colour of that frame, as rgb(hhhhhh) -- edit the file to change it"
 }
@@ -1380,6 +1464,10 @@ function parseConfig(raw) {
         // a typo in a hand-edited file, and a typo must not change how the picker is anchored.
         anchor: (o.anchor === "bar" || o.anchor === "center") ? o.anchor : "center",
         activate: (o.activate === "select") ? "select" : "enter",
+        // How workspaces are numbered (effectiveBlocks). "auto" follows Omarchy; the other two
+        // are for a setup auto reads wrongly. A typo must not flip the numbering: unknown is auto.
+        workspaceMode: (o.workspaceMode === "global" || o.workspaceMode === "per-monitor")
+            ? o.workspaceMode : "auto",
         lockBorder: (typeof o.lockBorder === "string" && LOCK_BORDER_RE.test(o.lockBorder))
             ? o.lockBorder : "rgb(ff4444)",
         lockBorderSize: (typeof o.lockBorderSize === "number" && isFinite(o.lockBorderSize))
@@ -1400,6 +1488,7 @@ var SETTING_CYCLES = {
     anchor: ["center", "bar"],
     activate: ["enter", "select"],
     motion: ["auto", "full", "off"],
+    workspaceMode: ["auto", "global", "per-monitor"],
     scrim: [true, false],
     hint: [true, false]
 }
@@ -2354,21 +2443,76 @@ function configWithKey(rawText, key, value) {
     return text2 + "\n"
 }
 
-// Per-monitor workspaces: a window moved onto a workspace Hyprland has not created yet makes it
-// on whatever monitor Hyprland picks. Put it on the monitor that owns its block instead. A
-// guarded chunk like the others (ADR-0002); a no-op when it is already there or never appeared.
-function homeWorkspaceLua(id, monitorName) {
+// ---- per-monitor chunks (docs/specs/2026-11-24-workspace-mode-design.md) ----
+// Lua expression: true when the compositor has workspace `ws` (a numeric-id string). A missing
+// workspace is nil on Hyprland; the `.id` test also keeps a placeholder table from counting.
+function workspaceExistsLua(ws) {
+    return '(function() local x = hl.get_workspace(' + ws + ') return x ~= nil and x.id ~= nil end)()'
+}
+
+// One atomic chunk that goes to workspace `id` in per-monitor mode, `owner` being the connector
+// that owns its block. A workspace that EXISTS is focused wherever it sits, exactly as in global
+// mode: it is never pulled across screens, so a guest stays where it was put and a wrong mode
+// guess costs nothing. Only one Hyprland has not created yet needs the owner — a workspace is
+// created on the focused monitor, so focus goes there first.
+function jumpLua(id, owner) {
     var ws = String(parseInt(id, 10))
-    var mon = JSON.stringify(String(monitorName))
+    var mon = validMonitorName(owner) ? owner : ""
     return (
         'function()\n' +
-        '  local w = hl.get_workspace(' + ws + ')\n' +
-        '  if not w or not w.monitor or w.monitor.name == ' + mon + ' then return end\n' +
         '  ' + dispatchGuardLua() + '\n' +
         '  local ok, err = pcall(function()\n' +
-        '    run(hl.dsp.workspace.move({ workspace = "' + ws + '", monitor = ' + mon + ' }))\n' +
+        (mon ? '    if not ' + workspaceExistsLua(ws) + ' then run(hl.dsp.focus({ monitor = "' + mon + '" })) end\n' : '') +
+        '    run(hl.dsp.focus({ workspace = "' + ws + '" }))\n' +
         '  end)\n' +
-        '  ' + reportLua('home workspace') + '\n' +
+        '  ' + reportLua('jump') + '\n' +
         'end'
     ).replace(/\n\s*/g, ' ')
+}
+
+// Wraps a drop's own payload (`payload`: one of the chunks above, or a bare dispatcher value) so
+// that a workspace the drop CREATES ends up on the monitor owning its block — Hyprland makes it
+// on whichever monitor it likes. One chunk, so the move and the homing cannot be reordered or
+// half-applied (ADR-0002). Whether the workspace existed is read BEFORE the payload runs: one
+// that was already there is never moved, wherever it sits. `after` is an optional Lua statement
+// run only when the workspace was homed (a floating window's exact position, which the transfer
+// between monitors shifts). The cursor is put back: workspace.move can warp it.
+function homedLua(payload, id, owner, after) {
+    var ws = String(parseInt(id, 10))
+    if (!validMonitorName(owner) || !(parseInt(id, 10) > 0)) return payload
+    return (
+        'function()\n' +
+        '  ' + dispatchGuardLua() + '\n' +
+        '  local existed = ' + workspaceExistsLua(ws) + '\n' +
+        '  local cur = hl.get_cursor_pos()\n' +
+        '  local p = ' + payload + '\n' +
+        '  local ok, err = pcall(function()\n' +
+        '    if type(p) == "function" then p() else run(p) end\n' +
+        '    if existed then return end\n' +
+        '    local w = hl.get_workspace(' + ws + ')\n' +
+        '    if not w or not w.monitor or w.monitor.name == "' + owner + '" then return end\n' +
+        '    run(hl.dsp.workspace.move({ workspace = "' + ws + '", monitor = "' + owner + '" }))\n' +
+        (after ? '    ' + after + '\n' : '') +
+        '  end)\n' +
+        '  ' + reportLua('home workspace') + '\n' +
+        '  ' + restoreCursorLua('cur') + '\n' +
+        'end'
+    ).replace(/\n\s*/g, ' ')
+}
+
+// Lua statement for homedLua's `after`: put floating window `addr` back at global `pos`.
+function windowPositionLua(addr, pos) {
+    return 'run(hl.dsp.window.move({ x = "' + Math.round(pos.x) + '", y = "' + Math.round(pos.y) +
+           '", window = "address:' + addr + '" }))'
+}
+
+// Lua statements run after a workspace changed monitor in per-monitor mode: Omarchy's own
+// reconcile renumbers it into the block of the monitor it is now on (same slot when free) and
+// puts the monitor it left back on a workspace of its own — what its SUPER+SHIFT+ALT+arrow does.
+// Without it the workspace stays a guest under its old id. Best effort by design: reconcile is
+// Omarchy's, may be absent or replaced, and a failure there must not undo a move that worked.
+function reconcileLua() {
+    return 'if o and o.workspaces and type(o.workspaces.reconcile) == "function" then ' +
+           'local rok, rerr = pcall(o.workspaces.reconcile) ' +
+           'if not rok then print("omascape: reconcile failed: " .. tostring(rerr)) end end'
 }

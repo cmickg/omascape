@@ -431,6 +431,158 @@ case("workspace move: a refused move is reported", function()
   eq(hl.__notifications[1].text:match("move workspace failed") ~= nil, true, hl.__notifications[1].text)
 end)
 
+-- WS_MOVE_PM: the same move in per-monitor mode, which then hands the result to Omarchy's own
+-- reconcile (Logic.reconcileLua) so the workspace is renumbered into its new monitor's block.
+local function withOmarchy(hl, reconcile)
+  globals(hl).o = { workspaces = { reconcile = reconcile } }
+end
+case("per-monitor workspace move: reconciles after the move, then restores the cursor", function()
+  local hl = Mock.new({ windows = tiledWindows() })
+  hl.__cursor = { x = 11, y = 22 }
+  local calls, movedFirst = 0, false
+  withOmarchy(hl, function() calls = calls + 1; movedFirst = #hl.__moved == 1 end)
+  run("WS_MOVE_PM", hl)
+  eq(#hl.__moved, 1); eq(calls, 1); eq(movedFirst, true, "reconcile must see the moved workspace")
+  eq(hl.__cursor.x, 11); eq(hl.__cursor.y, 22)
+  eq(#hl.__notifications, 0)
+end)
+case("per-monitor workspace move: a refused move is reported and never reconciled", function()
+  local hl = Mock.new({ windows = tiledWindows() })
+  local calls = 0
+  withOmarchy(hl, function() calls = calls + 1 end)
+  hl.__fail_on = "workspace.move"
+  run("WS_MOVE_PM", hl)
+  eq(calls, 0); eq(#hl.__notifications, 1)
+end)
+-- Reconcile is Omarchy's: absent on a machine without the module, replaced by a no-op under the
+-- global-workspaces workaround, and free to change. None of that may break a move that worked.
+case("per-monitor workspace move: no Omarchy module is not an error", function()
+  local hl = Mock.new({ windows = tiledWindows() })
+  run("WS_MOVE_PM", hl)
+  eq(#hl.__moved, 1); eq(#hl.__notifications, 0)
+end)
+case("per-monitor workspace move: a throwing reconcile is logged, the move stands", function()
+  local hl = Mock.new({ windows = tiledWindows() })
+  hl.__cursor = { x = 11, y = 22 }
+  withOmarchy(hl, function() error("boom") end)
+  run("WS_MOVE_PM", hl)
+  eq(#hl.__moved, 1); eq(#hl.__notifications, 0)
+  eq(table.concat(hl.__printed, "\n"):match("omascape: reconcile failed") ~= nil, true)
+  eq(hl.__cursor.x, 11, "the cursor is still restored after a failed reconcile")
+end)
+case("global workspace move never calls reconcile", function()
+  local hl = Mock.new({ windows = tiledWindows() })
+  local calls = 0
+  withOmarchy(hl, function() calls = calls + 1 end)
+  run("WS_MOVE", hl)
+  eq(calls, 0)
+end)
+case("per-monitor workspace swap: reconciles after the swap; a refused swap does not", function()
+  local hl = Mock.new({ windows = tiledWindows(), active_by_monitor = { ["eDP-1"] = { id = 1 } } })
+  local calls = 0
+  withOmarchy(hl, function() calls = calls + 1 end)
+  run("WS_SWAP_PM", hl)
+  eq(#hl.__swapped, 1); eq(calls, 1)
+  local stale = Mock.new({ windows = tiledWindows(), active_by_monitor = { ["eDP-1"] = { id = 2 } } })
+  local staleCalls = 0
+  withOmarchy(stale, function() staleCalls = staleCalls + 1 end)
+  run("WS_SWAP_PM", stale)
+  eq(#stale.__swapped, 0); eq(staleCalls, 0); eq(#stale.__notifications, 1)
+end)
+
+-- JUMP: workspace 12, owned by "HDMI-A-1" (see lua-check.sh). The rule under test: a workspace
+-- that exists is focused where it is — never fetched — and only a missing one needs its owner.
+local function seedWs(hl, id, monitor)
+  hl.__workspaces[tostring(id)] = { id = id, monitor = { name = monitor },
+                                    fullscreen_window = nil, fullscreen_mode = 0 }
+end
+case("jump: an existing workspace is focused where it sits, even off its owner", function()
+  local hl = Mock.new({ windows = tiledWindows() })
+  seedWs(hl, 12, "eDP-1")
+  run("JUMP", hl)
+  seq(hl, { "focus" })
+  eq(hl.__log[1].args.workspace, "12"); eq(hl.__log[1].args.monitor, nil)
+  eq(#hl.__moved, 0, "a jump never moves a workspace between monitors")
+end)
+case("jump: a workspace that does not exist is opened on the monitor owning its block", function()
+  local hl = Mock.new({ windows = tiledWindows() })
+  run("JUMP", hl)
+  seq(hl, { "focus", "focus" })
+  eq(hl.__log[1].args.monitor, "HDMI-A-1"); eq(hl.__log[2].args.workspace, "12")
+end)
+case("jump: a refused focus is reported", function()
+  local hl = Mock.new({ windows = tiledWindows() })
+  hl.__fail_on = "focus"
+  run("JUMP", hl)
+  eq(#hl.__notifications, 1)
+  eq(hl.__notifications[1].text:match("jump failed") ~= nil, true, hl.__notifications[1].text)
+end)
+
+-- HOMED_MOVE: 0xabc → workspace 12, owned by "HDMI-A-1" (see lua-check.sh).
+case("homed drop: a workspace the drop creates is moved to its owner, cursor restored", function()
+  local hl = Mock.new({ windows = tiledWindows() })
+  hl.__cursor = { x = 11, y = 22 }
+  hl.__create_on = "eDP-1"
+  run("HOMED_MOVE", hl)
+  seq(hl, { "window.move", "workspace.move", "cursor.move" })
+  eq(hl.__moved[1].workspace, "12"); eq(hl.__moved[1].monitor, "HDMI-A-1")
+  eq(hl.__windows["0xabc"].workspace.id, 12)
+  eq(hl.__cursor.x, 11); eq(hl.__cursor.y, 22)
+end)
+case("homed drop: a workspace created on its owner already is left alone", function()
+  local hl = Mock.new({ windows = tiledWindows() })
+  hl.__create_on = "HDMI-A-1"
+  run("HOMED_MOVE", hl)
+  eq(#hl.__moved, 0)
+end)
+-- THE regression this chunk replaced: the first version moved any workspace found off its
+-- block's monitor, so a drop onto a guest — or onto workspace 1 of a global desktop whose
+-- registry says block 0 lives elsewhere — dragged the whole workspace to another screen.
+case("homed drop: a workspace that already existed is never moved, wherever it sits", function()
+  local hl = Mock.new({ windows = tiledWindows() })
+  seedWs(hl, 12, "eDP-1")
+  hl.__create_on = "eDP-1"
+  run("HOMED_MOVE", hl)
+  eq(hl.__windows["0xabc"].workspace.id, 12, "the window still moves")
+  eq(#hl.__moved, 0)
+end)
+case("homed drop: a refused window move is reported and nothing is homed", function()
+  local hl = Mock.new({ windows = tiledWindows() })
+  hl.__create_on = "eDP-1"
+  hl.__fail_on = "window.move"
+  run("HOMED_MOVE", hl)
+  eq(#hl.__moved, 0); eq(#hl.__notifications, 1)
+  eq(hl.__notifications[1].text:match("home workspace failed") ~= nil, true, hl.__notifications[1].text)
+end)
+case("homed drop: a refused homing is reported", function()
+  local hl = Mock.new({ windows = tiledWindows() })
+  hl.__create_on = "eDP-1"
+  hl.__fail_on = "workspace.move"
+  run("HOMED_MOVE", hl)
+  eq(#hl.__notifications, 1)
+end)
+
+-- HOMED_FLOAT: floating 0xabc → workspace 12 at (10, 20), wrapped the same way. The transfer
+-- between monitors shifts a floating window, so the position is applied again after the homing.
+local function floatingWindows()
+  local w = tiledWindows(); w["0xabc"].floating = true; return w
+end
+case("homed floating drop: positions, homes the new workspace, then positions again", function()
+  local hl = Mock.new({ windows = floatingWindows() })
+  hl.__create_on = "eDP-1"
+  run("HOMED_FLOAT", hl)
+  local names = table.concat(Mock.names(hl), ",")
+  eq(names:match("^window%.move,window%.move,.*workspace%.move,window%.move,cursor%.move$") ~= nil, true, names)
+  local last = hl.__log[#hl.__log - 1].args
+  eq(last.x, "10"); eq(last.y, "20")
+end)
+case("homed floating drop: onto an existing workspace it is exactly the plain chunk", function()
+  local hl = Mock.new({ windows = floatingWindows() })
+  seedWs(hl, 12, "HDMI-A-1")
+  run("HOMED_FLOAT", hl)
+  eq(#hl.__moved, 0); eq(hl.__seen["window.move"], 2)
+end)
+
 -- WS_SWAP: workspace 1, from "eDP-1" to "HDMI-A-1" (see lua-check.sh)
 case("workspace swap: swaps when the workspace is still active on its monitor", function()
   local hl = Mock.new({ windows = tiledWindows(), active_by_monitor = { ["eDP-1"] = { id = 1 } } })

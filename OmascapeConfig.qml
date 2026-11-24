@@ -19,6 +19,10 @@ QtObject {
     // "enter"  — a digit jumps and a click focuses, both leaving the overview.
     // "select" — both select instead; Enter, the same digit again, or a double-click commits.
     property string activate: "enter"
+    // How workspaces are numbered (docs/specs/2026-11-24-workspace-mode-design.md): "auto"
+    // follows Omarchy — one 1-10 for every screen, or since 4.5 a 1-10 per monitor — and
+    // "global" | "per-monitor" say so outright for a setup auto reads wrongly.
+    property string workspaceMode: "auto"
     // Share-time reminder frame (docs/specs/2026-09-12-lock-design.md, addendum): the local-only
     // frame omascape draws around a monitor that is SHOWING an armed workspace while a share is
     // running (LockFrame.qml — four layer-shell strips, blanked in every capture). `lockBorder`
@@ -79,6 +83,7 @@ QtObject {
         cfg.hint = o.hint
         cfg.workspaces = o.workspaces
         cfg.activate = o.activate
+        cfg.workspaceMode = o.workspaceMode
         cfg.motion = o.motion
         cfg.anchor = o.anchor
         cfg.lockBorder = o.lockBorder

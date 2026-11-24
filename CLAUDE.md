@@ -57,6 +57,13 @@ These are the constraints that have cost the most time. Each links the record th
   `-1` is the only "none" sentinel. Writing `>= 0` again compiles, passes, and silently excludes
   the scratchpad from whatever that code does. Excluding specials on purpose needs an explicit
   specials test, not a sign test.
+- **Workspace numbering is `blockByMon`, and an existing workspace is never moved**
+  (`lore/knowledge/adrs/0012-workspace-numbering-mode.md`). Omarchy 4.5 numbers workspaces per
+  monitor, but its block registry also exists on desktops running global workspaces — so the mode
+  is decided once, by `Logic.effectiveBlocks`, and everything else reads `blockByMon` (`{}` means
+  global). Never read the registry or `workspaceMode` directly, and never dispatch something that
+  relocates a workspace that already exists (`o.workspaces.focus` does): a wrong mode guess must
+  stay cosmetic.
 - **A `SKIP:` is not a pass** (`lore/knowledge/adrs/0003-test-tiers.md`). It is only enforced for
   `tests/lua-check.sh` (via `CI: "1"`); `tests/integration/` still exits 0 on every skip path, so
   read its output rather than its exit code; `tests/bar-widget-api.sh` enforces it the other way

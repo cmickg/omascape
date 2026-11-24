@@ -106,6 +106,7 @@ qml = qml.replace('id: root', '''id: root
     property alias testHintGlass: bottomBarGlass
     property alias testConfig: config
     property alias testLocks: locks
+    property alias testWorkspaces: omarchyWorkspaces
     property alias testEnterAnim: enterAnim
     property alias testKeys: keyCatcher
     property alias testBar: findBar
@@ -300,6 +301,7 @@ peeklayer = replaced(peeklayer, '    id: peek\n',
     'import QtQuick\nQtObject { property bool scrim: true; property bool hint: true\n'
     '           property int workspaces: 0\n'
     '           property string activate: "enter"\n'
+    '           property string workspaceMode: "auto"\n'
     '           property string motion: "auto"; property string motionEffective: "full"\n'
     '           property string anchor: "center"\n'
     '           property bool barTransparent: false\n'
@@ -390,6 +392,23 @@ peeklayer = replaced(peeklayer, '    id: peek\n',
     '        if (failWrites) { writeFailures++; writeFailed("stub") }\n'
     '        else writes = writes.concat([JSON.stringify({ armed: armed })])\n'
     '    }\n'
+    '}\n')
+# Omarchy's workspace-numbering state: the real OmascapeWorkspaces.qml reads four of Omarchy's
+# files through Quickshell.Io. The stub keeps its whole contract — `blocks`, `global`, `changed()`
+# and `refresh()` — and lets a test stand in for the files: `feed(text)` is the registry
+# arriving or being rewritten (parsed by the same Logic.parseBlocks), `setGlobal(on)` a numbering
+# toggle flipping. It starts with no registry, i.e. a pre-4.5 or non-Omarchy machine, so every
+# suite that does not ask for per-monitor numbering runs exactly as it did before the mode
+# existed. NOT reproduced: which of the two registry paths wins, and the watches (live check).
+(dest / 'OmascapeWorkspaces.qml').write_text(
+    'import QtQuick\nimport "logic.js" as Logic\nQtObject {\n'
+    '    property var blocks: ({})\n'
+    '    property bool global: false\n'
+    '    property int refreshes: 0\n'
+    '    signal changed()\n'
+    '    function refresh() { refreshes++ }\n'
+    '    function feed(text) { blocks = Logic.parseBlocks(text); changed() }\n'
+    '    function setGlobal(on) { global = on; changed() }\n'
     '}\n')
 # Emulates shell.qml's manifest-driven Loader.active (shell.qml:623-626): a standalone fixture
 # file so the shell-like Loader in tst_drag.qml can read keepLoaded without a circular reference
