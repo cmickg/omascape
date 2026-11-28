@@ -195,17 +195,29 @@ function parseBlocks(text) {
 // The blocks omascape acts on, or {} for global numbering. `setting` is the `workspaceMode`
 // config key, `blocks` the parsed registry, `connected` a name -> true map of real monitors,
 // `signals.global` whether Omarchy (or a toggle plugin) says per-monitor workspaces are off, and
-// `workspaces` the compositor's own list ({ id, monitorName, occupied }).
+// `workspaces` the compositor's own list ({ id, monitorName, homeless, synthetic }).
 //
 // Omarchy 4.5.0 has no switch and so nothing to read the mode from; the registry exists either
-// way. So "auto" needs every sign to agree, and the last one is the compositor itself: an
-// OCCUPIED workspace sitting on one connected monitor while its block belongs to ANOTHER
-// connected monitor cannot happen under Omarchy's reconcile (it renumbers or sends it home), and
-// is exactly what a global layout pinned by workspace rules looks like — 1-5 on the second
-// screen. Empty workspaces do not count: Hyprland parks a monitor on any free number.
-// "per-monitor" skips the signs (a full block can leave a legitimate guest behind and trip the
-// check), "global" skips everything. No registry line for a connected monitor means there is
-// nothing to number by, whatever the setting says.
+// way. So "auto" needs every sign to agree, and the compositor has the last two words:
+//
+//   nothing contradicts — no workspace, EMPTY OR NOT, sits on one registered monitor while its
+//     block belongs to ANOTHER connected one. Omarchy's reconcile renumbers such a workspace or
+//     sends it home; a global layout pinned by workspace rules (1-5 on the second screen) is
+//     made of them. Empty ones count: an empty workspace that exists is one a monitor is showing
+//     or a rule keeps, and on a global desktop the screen with no windows is exactly where the
+//     only evidence is.
+//   something confirms — every registered monitor whose block is not the first has a workspace
+//     of its OWN block on it. Reconcile parks each monitor on one; a global desktop has none
+//     (ids 11+), which is what tells a lone external screen showing 1-10 with the laptop lid
+//     shut — nothing there contradicts — from a per-monitor one. Block 0 needs no proof: with
+//     only that monitor connected the two modes are the same numbers.
+//
+// Both can misread a per-monitor desktop for the moment between a hotplug and Omarchy's
+// reconcile, and the first while a full block leaves a guest behind; either way the answer is
+// "global", the mode in which omascape does nothing new. "per-monitor" skips the signs, "global"
+// skips everything. No registry line for a connected monitor means there is nothing to number
+// by, whatever the setting says. A workspace the caller filed under a fallback monitor
+// (`homeless`) says nothing about where it is.
 function effectiveBlocks(setting, blocks, connected, signals, workspaces) {
     var out = {}, any = false
     if (setting === "global") return out
@@ -216,14 +228,16 @@ function effectiveBlocks(setting, blocks, connected, signals, workspaces) {
     }
     if (!any || setting === "per-monitor") return out
     if (signals && signals.global) return {}
-    var list = workspaces || []
+    var list = workspaces || [], confirmed = {}
     for (var i = 0; i < list.length; i++) {
         var w = list[i]
-        if (!w || !(w.id > 0) || w.synthetic || !w.occupied) continue
+        if (!w || !(w.id > 0) || w.synthetic || w.homeless) continue
         if (!out.hasOwnProperty(w.monitorName)) continue
-        var owner = ownerOf(w.id, out)
-        if (owner && owner !== w.monitorName) return {}
+        if (blockOf(w.id) === out[w.monitorName]) { confirmed[w.monitorName] = true; continue }
+        if (ownerOf(w.id, out)) return {}
     }
+    for (var mon in out)
+        if (out.hasOwnProperty(mon) && out[mon] > 0 && !confirmed[mon]) return {}
     return out
 }
 
@@ -240,7 +254,8 @@ function isGuest(id, monitorName, blockByMon) {
 // mode, except for a guest (above). `guest` is isGuest() for the box's own monitor.
 function workspaceLabel(id, blockByMon, guest) {
     if (isScratchpad(id)) return "S"
-    var n = (perMonitor(blockByMon) && id > 0 && !guest) ? slotOf(id) : id
+    if (guest) return String(id)
+    var n = (perMonitor(blockByMon) && id > 0) ? slotOf(id) : id
     return n === 10 ? "0" : String(n)
 }
 
@@ -1078,18 +1093,28 @@ function floatingMoveLua(addr, targetWs, pos) {
 // workspace, takes monitor focus with it and WARPS THE CURSOR to the destination's centre (the Lua
 // dispatcher exposes no noWarpCursor). The chunk warps the cursor back so the pointer never leaves
 // the overview's screen. Focus is deliberately not restored — the compositor's outcome stands.
-// `reconcile` (per-monitor mode only) hands the result to Omarchy afterwards — see reconcileLua.
-function workspaceMoveLua(wsId, monitorName, reconcile) {
-    var ws = wsSelector(wsId)
+// `blockByMon` (per-monitor mode only, a numbered workspace only) renumbers it afterwards — see
+// adoptLua.
+function workspaceMoveLua(wsId, monitorName, blockByMon) {
+    var ws = wsSelector(wsId), pm = perMonitor(blockByMon) && wsId > 0
     return (
         'function()\n' +
         '  local cur = hl.get_cursor_pos()\n' +
         '  ' + dispatchGuardLua() + '\n' +
         '  local ok, err = pcall(function()\n' +
+        (pm ? '    ' + adoptLua(blockByMon) + '\n' +
+              '    local w0 = hl.get_workspace(' + ws + ')\n' +
+              '    local from = w0 and w0.monitor and w0.monitor.name\n' +
+              '    local aw, fm = hl.get_active_workspace(), hl.get_active_monitor()\n' +
+              '    local led, fname = aw ~= nil and aw.id == ' + ws + ', fm and fm.name\n' : '') +
         '    run(hl.dsp.workspace.move({ monitor = "' + monitorName + '", workspace = "' + ws + '" }))\n' +
+        (pm ? '    local now = adopt(' + ws + ', "' + monitorName + '")\n' +
+              '    if from and from ~= "' + monitorName + '" and settle(from) then\n' +
+              '      if led then run(hl.dsp.focus({ workspace = tostring(now) }))\n' +
+              '      elseif fname then run(hl.dsp.focus({ monitor = fname })) end\n' +
+              '    end\n' : '') +
         '  end)\n' +
         '  ' + reportLua('move workspace') + '\n' +
-        (reconcile ? '  if ok then ' + reconcileLua() + ' end\n' : '') +
         '  ' + restoreCursorLua('cur') + '\n' +
         'end'
     ).replace(/\n\s*/g, ' ')
@@ -1101,8 +1126,12 @@ function workspaceMoveLua(wsId, monitorName, reconcile) {
 // may have switched workspaces since the last rebuild — so the chunk verifies the identity first
 // and refuses rather than swapping a workspace the user never chose. One dispatcher, so the swap
 // itself can never half-apply.
-function workspaceSwapLua(wsId, monitorA, monitorB, reconcile) {
-    var ws = wsSelector(wsId)
+// `blockByMon` (per-monitor mode only) renumbers both afterwards. The usual swap is between the
+// same slot of two blocks (1 and 11), where each wants the id the other still holds: those two
+// exchange ids through a spare one, so both screens keep the number they showed. Anything else
+// is two adoptions (adoptLua).
+function workspaceSwapLua(wsId, monitorA, monitorB, blockByMon) {
+    var ws = wsSelector(wsId), pm = perMonitor(blockByMon) && wsId > 0
     return (
         'function()\n' +
         '  local cur = hl.get_cursor_pos()\n' +
@@ -1112,10 +1141,24 @@ function workspaceSwapLua(wsId, monitorA, monitorB, reconcile) {
         '    if not a or tostring(a.id) ~= "' + ws + '" then\n' +
         '      error("workspace ' + ws + ' is no longer active on ' + monitorA + '", 0)\n' +
         '    end\n' +
+        (pm ? '    ' + adoptLua(blockByMon) + '\n' +
+              '    local b0 = hl.get_active_workspace("' + monitorB + '")\n' +
+              '    local ia, ib = ' + ws + ', b0 and b0.id\n' : '') +
         '    run(hl.dsp.workspace.swap_monitors({ monitor1 = "' + monitorA + '", monitor2 = "' + monitorB + '" }))\n' +
+        (pm ? '    local ba, bb = blocks["' + monitorA + '"], blocks["' + monitorB + '"]\n' +
+              '    if ib and ib > 0 and ba ~= nil and bb ~= nil and ba ~= bb and blk(ia) == ba and blk(ib) == bb\n' +
+              '       and (ia - 1) % 10 == (ib - 1) % 10 then\n' +
+              '      local spare = 990001\n' +
+              '      while has(spare) do spare = spare + 1 end\n' +
+              '      run(hl.dsp.workspace.change_id({ workspace = tostring(ia), id = spare }))\n' +
+              '      run(hl.dsp.workspace.change_id({ workspace = tostring(ib), id = ia }))\n' +
+              '      run(hl.dsp.workspace.change_id({ workspace = tostring(spare), id = ib }))\n' +
+              '    else\n' +
+              '      adopt(ia, "' + monitorB + '")\n' +
+              '      if ib and ib > 0 then adopt(ib, "' + monitorA + '") end\n' +
+              '    end\n' : '') +
         '  end)\n' +
         '  ' + reportLua('swap workspaces') + '\n' +
-        (reconcile ? '  if ok then ' + reconcileLua() + ' end\n' : '') +
         '  ' + restoreCursorLua('cur') + '\n' +
         'end'
     ).replace(/\n\s*/g, ' ')
@@ -2007,13 +2050,16 @@ function lockFrameVisible(sharing, armed, mon) {
 //   activespecialv2>>id,name,monname    — a special workspace opened/closed there ("" id+name = closed)
 //   moveworkspacev2>>id,name,monname    — a workspace moved to another monitor
 //   monitoraddedv2 / monitorremovedv2   — the set of monitors changed
+//   changeworkspaceid                   — a workspace was renumbered (Omarchy's reconcile, or a
+//                                         per-monitor Move/Swap here); the monitor showing it
+//                                         still reports the old id (the stock bar refreshes too)
 //   configreloaded                      — every Lua global (our layer rule included) is gone
 // Deliberately NOT the whole event stream: a refresh is an IPC round trip, and window titles,
 // focus changes and open/close events cannot move a workspace between monitors.
 function lockFrameRefreshEvent(name) {
     return name === "workspacev2" || name === "focusedmonv2" || name === "activespecialv2" ||
            name === "moveworkspacev2" || name === "monitoraddedv2" || name === "monitorremovedv2" ||
-           name === "configreloaded"
+           name === "changeworkspaceid" || name === "configreloaded"
 }
 
 // The configured colour (Hyprland's `rgb(rrggbb)` / `rgba(rrggbbaa)`, validated by
@@ -2506,13 +2552,61 @@ function windowPositionLua(addr, pos) {
            '", window = "address:' + addr + '" }))'
 }
 
-// Lua statements run after a workspace changed monitor in per-monitor mode: Omarchy's own
-// reconcile renumbers it into the block of the monitor it is now on (same slot when free) and
-// puts the monitor it left back on a workspace of its own — what its SUPER+SHIFT+ALT+arrow does.
-// Without it the workspace stays a guest under its old id. Best effort by design: reconcile is
-// Omarchy's, may be absent or replaced, and a failure there must not undo a move that worked.
-function reconcileLua() {
-    return 'if o and o.workspaces and type(o.workspaces.reconcile) == "function" then ' +
-           'local rok, rerr = pcall(o.workspaces.reconcile) ' +
-           'if not rok then print("omascape: reconcile failed: " .. tostring(rerr)) end end'
+// Lua statements defining what a per-monitor Move/Swap needs after a workspace changed monitor,
+// for use INSIDE the chunk's guarded pcall (they dispatch through run()). Omarchy keeps a
+// workspace it moves by hand where it was put and renumbers it into that monitor's block
+// (o.workspaces.move_to_monitor); these do the same for the ONE workspace omascape moved:
+//
+//   adopt(id, mon)  renumber workspace `id` into `mon`'s block — the same slot when free, else
+//                   the first free one — and return the id it ends with. With all ten taken it
+//                   keeps its id and stays a guest, as Omarchy's does.
+//   settle(mon)     Hyprland fills the gap a visible workspace leaves with any workspace it
+//                   finds, or a fresh one under the lowest free number — someone else's. Put the
+//                   monitor back on the lowest of its own, or its first. True when it had to.
+//
+// Deliberately not o.workspaces.reconcile(): that is Omarchy's whole-desktop pass, which sends a
+// workspace moved into a FULL block straight back, relocates unrelated guests, and discards its
+// dispatch results (two reviews, 2026-11-28). Omarchy's own move is not reachable either — it
+// acts on the focused workspace only and its helpers are local. `blocks` is baked in from
+// blockByMon, so the chunk needs nothing of Omarchy's at run time. No `//`: LuaJIT has none.
+function adoptLua(blockByMon) {
+    var rows = []
+    for (var k in blockByMon)
+        if (blockByMon.hasOwnProperty(k)) rows.push('["' + k + '"] = ' + blockByMon[k])
+    rows.sort()
+    return (
+        'local blocks = { ' + rows.join(', ') + ' }\n' +
+        'local function has(id) local x = hl.get_workspace(id) return x ~= nil and x.id ~= nil end\n' +
+        'local function blk(id) return math.floor((id - 1) / ' + SLOTS + ') end\n' +
+        'local function adopt(id, mon)\n' +
+        '  local b = blocks[mon]\n' +
+        '  if b == nil or blk(id) == b then return id end\n' +
+        '  local to = b * ' + SLOTS + ' + (id - 1) % ' + SLOTS + ' + 1\n' +
+        '  if has(to) then\n' +
+        '    to = nil\n' +
+        '    for s = 1, ' + SLOTS + ' do\n' +
+        '      if not has(b * ' + SLOTS + ' + s) then to = b * ' + SLOTS + ' + s break end\n' +
+        '    end\n' +
+        '  end\n' +
+        '  if not to then return id end\n' +
+        '  run(hl.dsp.workspace.change_id({ workspace = tostring(id), id = to }))\n' +
+        '  return to\n' +
+        'end\n' +
+        'local function settle(mon)\n' +
+        '  local b, m = blocks[mon], hl.get_monitor(mon)\n' +
+        '  local a = m and m.active_workspace\n' +
+        '  if b == nil or not a or not a.id or a.id < 1 or a.special or blk(a.id) == b then return false end\n' +
+        '  local owned = false\n' +
+        '  for _, ob in pairs(blocks) do if ob == blk(a.id) then owned = true end end\n' +
+        '  if not owned then return false end\n' +
+        '  local home = nil\n' +
+        '  for _, w in ipairs(hl.get_workspaces()) do\n' +
+        '    if w.id and w.id > 0 and not w.special and blk(w.id) == b and w.monitor and w.monitor.name == mon\n' +
+        '       and (not home or w.id < home) then home = w.id end\n' +
+        '  end\n' +
+        '  run(hl.dsp.focus({ monitor = mon }))\n' +
+        '  run(hl.dsp.focus({ workspace = tostring(home or (b * ' + SLOTS + ' + 1)) }))\n' +
+        '  return true\n' +
+        'end'
+    )
 }

@@ -35,8 +35,16 @@ QtObject {
     property bool optOutPresent: false
     property bool globalFlag: false
 
+    // What the four files currently add up to. `changed` fires only when that differs from last
+    // time: refresh() reloads all four on every open, and four unconditional signals would be
+    // four rebuilds (and four digit-latch resets) for a registry that says what it said before.
+    property string seen: ""
     function apply() {
-        blocks = Logic.parseBlocks(currentText !== null ? currentText : (legacyText || ""))
+        var src = currentText !== null ? currentText : (legacyText || "")
+        var now = (global ? "g" : "p") + "\n" + src
+        if (now === seen) return
+        seen = now
+        blocks = Logic.parseBlocks(src)
         changed()
     }
 
@@ -68,16 +76,16 @@ QtObject {
         path: ws.stateDir + "/toggles/no-monitor-workspaces"
         watchChanges: true
         printErrors: false
-        onLoaded: { ws.optOutPresent = true; ws.changed() }
-        onLoadFailed: { ws.optOutPresent = false; ws.changed() }
+        onLoaded: { ws.optOutPresent = true; ws.apply() }
+        onLoadFailed: { ws.optOutPresent = false; ws.apply() }
         onFileChanged: reload()
     }
     property FileView globalFile: FileView {
         path: ws.stateDir + "/monitors/global-workspaces"
         watchChanges: true
         printErrors: false
-        onLoaded: { ws.globalFlag = (text().trim() === "1"); ws.changed() }
-        onLoadFailed: { ws.globalFlag = false; ws.changed() }
+        onLoaded: { ws.globalFlag = (text().trim() === "1"); ws.apply() }
+        onLoadFailed: { ws.globalFlag = false; ws.apply() }
         onFileChanged: reload()
     }
 }

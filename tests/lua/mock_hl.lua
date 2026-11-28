@@ -69,6 +69,24 @@ function M.new(opts)
   function hl.get_workspace(id)
     return hl.__workspaces[tostring(id)] or { fullscreen_window = nil, fullscreen_mode = 0 }
   end
+  -- Every seeded workspace, lowest id first (pairs() order would make "the lowest of its own"
+  -- assertions depend on hash order).
+  function hl.get_workspaces()
+    local out = {}
+    for _, w in pairs(hl.__workspaces) do out[#out + 1] = w end
+    table.sort(out, function(l, r) return l.id < r.id end)
+    return out
+  end
+  -- Monitors exist only where a case names what they show (`active_by_monitor`); the answer
+  -- carries the two fields the chunks read.
+  hl.__focused_monitor = opts.focused_monitor or nil
+  function hl.get_monitor(name)
+    if hl.__active_by_monitor[name] == nil then return nil end
+    return { name = name, active_workspace = hl.__active_by_monitor[name] }
+  end
+  function hl.get_active_monitor()
+    return hl.__focused_monitor and hl.get_monitor(hl.__focused_monitor) or nil
+  end
   function hl.get_config(k)
     local v = hl.__config[k]
     if v == nil then return nil, "unknown config key '" .. k .. "'" end
@@ -203,7 +221,7 @@ function M.new(opts)
                close = d("window.close"),
                bring_to_top = d("window.bring_to_top"), alter_zorder = d("window.alter_zorder") },
     workspace = { toggle_special = d("workspace.toggle_special"), move = d("workspace.move"),
-                  swap_monitors = d("workspace.swap_monitors") },
+                  swap_monitors = d("workspace.swap_monitors"), change_id = d("workspace.change_id") },
   }
   function hl.dispatch(desc)
     hl.__log[#hl.__log + 1] = desc
@@ -221,9 +239,21 @@ function M.new(opts)
       -- Modelled here because a chunk that restores focus to a window it has just moved away
       -- takes the user with it, and a mock whose active workspace never moves cannot show that.
       if w and w.workspace then hl.__active_workspace = w.workspace end
+      if a.monitor then hl.__focused_monitor = a.monitor end
       if a.workspace then
         local n = tonumber(a.workspace)
         hl.__active_workspace = n and { id = n } or { id = -99, name = a.workspace }
+        -- A workspace is shown on the monitor it lives on; one that does not exist is created on
+        -- the focused monitor. Only for cases that model monitors at all.
+        if n and hl.__focused_monitor then
+          local known = hl.__workspaces[tostring(n)]
+          if not known then
+            known = { id = n, monitor = { name = hl.__focused_monitor }, fullscreen_window = nil, fullscreen_mode = 0 }
+            hl.__workspaces[tostring(n)] = known
+          end
+          hl.__active_by_monitor[known.monitor.name] = known
+          hl.__focused_monitor = known.monitor.name
+        end
       end
     elseif desc.name == "window.float" and w then
       -- Absolute, not a toggle: Hyprland's parseToggleStr maps "on"/"off" to ENABLE/DISABLE and
@@ -296,15 +326,49 @@ function M.new(opts)
       -- (moveWorkspaceToMonitor, 0.56.2) and is asserted on the nested rig, not here.
       hl.__moved[#hl.__moved + 1] = { workspace = a.workspace, monitor = a.monitor }
       local moved = hl.__workspaces[tostring(a.workspace)]
-      if moved then moved.monitor = { name = a.monitor } end
+      if moved then
+        local left = moved.monitor and moved.monitor.name
+        moved.monitor = { name = a.monitor }
+        -- A monitor whose visible workspace leaves is put on whatever the case says the
+        -- compositor picks (`hl.__fill = { id = … }`); where that is on the real thing is the
+        -- nested rig's business.
+        if left and left ~= a.monitor and hl.__active_by_monitor[left]
+           and hl.__active_by_monitor[left].id == moved.id and hl.__fill then
+          local fill = hl.__workspaces[tostring(hl.__fill.id)]
+          if not fill then
+            fill = { id = hl.__fill.id, monitor = { name = left }, fullscreen_window = nil, fullscreen_mode = 0 }
+            hl.__workspaces[tostring(fill.id)] = fill
+          end
+          hl.__active_by_monitor[left] = fill
+        end
+      end
       -- Stand-in for the real compositor's cursor warp to the destination monitor's centre
       -- (moveWorkspaceToMonitor, 0.56.2 — no noWarpCursor from Lua): a fixed, clearly-not-the-
       -- fixture's-starting-position value, so a chunk that captures the cursor position AFTER
       -- this dispatch (instead of before) restores the warped value instead of undoing it, and
       -- the "cursor restored" assertion can actually tell the two orderings apart.
       hl.__cursor = { x = 9999, y = 9999 }
+    elseif desc.name == "workspace.change_id" then
+      -- Renumbering onto an id in use is refused, as on Hyprland; the same table keeps its
+      -- identity, so a monitor showing it shows the new number.
+      hl.__renumbered = hl.__renumbered or {}
+      local ws = hl.__workspaces[tostring(a.workspace)]
+      if not ws or hl.__workspaces[tostring(a.id)] then
+        return { ok = false, error = "cannot renumber " .. tostring(a.workspace) .. " to " .. tostring(a.id) }
+      end
+      hl.__workspaces[tostring(a.workspace)] = nil
+      ws.id = a.id
+      hl.__workspaces[tostring(a.id)] = ws
+      hl.__renumbered[#hl.__renumbered + 1] = { from = tonumber(a.workspace), to = a.id }
     elseif desc.name == "workspace.swap_monitors" then
       hl.__swapped[#hl.__swapped + 1] = { monitor1 = a.monitor1, monitor2 = a.monitor2 }
+      -- Each monitor's active workspace goes to the other, for cases that seeded both as real
+      -- workspaces (the older ones seed bare `{ id = n }` tables and assert the dispatch only).
+      local x, y = hl.__active_by_monitor[a.monitor1], hl.__active_by_monitor[a.monitor2]
+      if x and y and x.monitor and y.monitor then
+        x.monitor, y.monitor = { name = a.monitor2 }, { name = a.monitor1 }
+        hl.__active_by_monitor[a.monitor1], hl.__active_by_monitor[a.monitor2] = y, x
+      end
       -- Same reasoning as workspace.move above (swapActiveWorkspaces also warps the cursor to
       -- the now-active workspace, 0.56.2): warp here too, so a chunk that captures the cursor
       -- AFTER dispatching instead of before restores the warp instead of undoing it.

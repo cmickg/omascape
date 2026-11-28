@@ -235,7 +235,7 @@ Item {
     function moveWorkspace(wsId, monitorName) {
         if (!Logic.validMonitorName(monitorName)) return
         clearPendingForWorkspace(wsId)
-        Hyprland.dispatch(Logic.workspaceMoveLua(wsId, monitorName, Logic.perMonitor(blockByMon)))
+        Hyprland.dispatch(Logic.workspaceMoveLua(wsId, monitorName, blockByMon))
         scheduleRebuild()
     }
     function swapWorkspace(wsId, monitorName) {
@@ -244,7 +244,7 @@ Item {
         if (!b || !Logic.validMonitorName(b.monitorName)) return
         if (monitorName === b.monitorName) return
         clearPendingForWorkspace(wsId)
-        Hyprland.dispatch(Logic.workspaceSwapLua(wsId, b.monitorName, monitorName, Logic.perMonitor(blockByMon)))
+        Hyprland.dispatch(Logic.workspaceSwapLua(wsId, b.monitorName, monitorName, blockByMon))
         scheduleRebuild()
     }
     Connections {
@@ -486,10 +486,11 @@ Item {
             // synthetic id on the nearest lower REAL one's monitor, so a homeless workspace 6
             // silently swallows the wells for 7, 8 and 9 too (found on a real desktop,
             // 2026-09-18). The scratchpad row has always taken this same fallback.
-            var monName = (mon && monNames[mon.name]) ? mon.name : focusedMonitorName
+            var homeless = !(mon && monNames[mon.name])
+            var monName = homeless ? focusedMonitorName : mon.name
             var wsSel = Logic.wsSelector(wsId)
             var wsArmed = locks.isArmed(wsSel), wsPlaceholder = locks.placeholder(wsSel)
-            wss.push({ id: wsId, monitorName: monName, special: special,
+            wss.push({ id: wsId, monitorName: monName, homeless: homeless, special: special,
                        focused: ws.id === focusedWsId,
                        occupied: ws.toplevels && ws.toplevels.values.length > 0,
                        // Close all is offered only above ONE window (see Logic.workspaceMenuRows):

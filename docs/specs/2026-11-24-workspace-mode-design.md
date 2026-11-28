@@ -64,22 +64,46 @@ layout is built from.
 - **`"auto"`** — per-monitor only when **all** of these hold:
   1. the registry names at least one connected monitor;
   2. neither upstream "global" signal is present;
-  3. no **occupied** workspace sits on one connected, registered monitor while its block belongs
-     to a **different** connected monitor.
+  3. nothing contradicts the registry: no workspace, **empty or not**, sits on one connected,
+     registered monitor while its block belongs to a **different** connected monitor;
+  4. something confirms it: every connected, registered monitor whose block is not the first has
+     at least one workspace of its **own** block on it.
 
-Check 3 is the one that reads the compositor instead of a file, and it is what classifies the
-measured desktop correctly. Under Omarchy's own reconcile that state does not persist: a workspace
-on the wrong monitor is renumbered into its host's block or sent home. Under a global layout
-pinned by rules it is the normal state. Exclusions, each deliberate:
+Checks 3 and 4 read the compositor instead of a file. Under Omarchy's own reconcile a workspace
+on the wrong monitor is renumbered into its host's block or sent home, and every monitor is
+parked on a workspace of its own block; under a global layout pinned by rules the first is the
+normal state and the second never happens (ids 11 and up). What does not count, each deliberate:
 
-- *Empty* workspaces do not count — Hyprland parks a monitor on any free number.
-- A workspace whose block **no connected monitor** owns does not count — that is a real guest,
-  left by an unplugged screen.
-- A workspace on a monitor the registry does not name yet does not count — a hotplug in flight.
+- A workspace whose block **no connected monitor** owns is not a contradiction — that is a real
+  guest, left by an unplugged screen.
+- A workspace on a monitor the registry does not name yet — a hotplug in flight.
+- A workspace Hyprland reports on no known monitor, which `buildInput()` files under the focused
+  one (`homeless`): it says nothing about where it is.
+- Block 0 needs no confirmation: with only that monitor connected, the two modes produce the same
+  numbers.
 
-Known false negative: Omarchy leaves a guest in place when the destination block is full (all ten
-slots used). With its owner still connected, check 3 reads that as global until the guest is
-moved or closed. `"per-monitor"` exists for that case.
+**Why check 4 exists, and why empty workspaces count.** The first version of this design had
+only check 3, and only for *occupied* workspaces. Two independent reviews (2026-11-28) showed it
+reading ordinary global desktops as per-monitor:
+
+- *Lid shut.* Only the external screen is connected and the registry gives it block 1. It shows
+  global 1–10, all in block 0, whose owner is unplugged — so nothing contradicts. Twenty wells,
+  and the `1` key created workspace 11. Only the missing confirmation tells this from a
+  per-monitor desktop.
+- *A screen with no windows.* The measured desktop with nothing on 1–5, or the usual 1–5 laptop /
+  6–10 external split with the external screen empty. The only evidence is an empty workspace.
+  An empty workspace that *exists* is one a monitor is showing or a rule keeps alive; Hyprland
+  destroys the rest.
+
+Known false negatives, both answered "global" — the mode in which omascape does nothing new:
+
+- Omarchy leaves a guest in place when the destination block is full (all ten slots used). With
+  its owner still connected, check 3 reads that as global until the guest is moved or closed.
+- Between a hotplug and Omarchy's reconcile a new monitor sits on an empty low-numbered workspace.
+
+Known false positive: a global desktop that uses workspace ids above 10 and happens to have one
+in each non-first monitor's block with nothing contradicting. `"global"` and `"per-monitor"`
+exist for these.
 
 ### Reading Omarchy's state: `OmascapeWorkspaces.qml`
 
@@ -126,13 +150,38 @@ same monitor has focus, so the latch is dropped when the base changes between pr
 
 ### Move and Swap
 
-In per-monitor mode `workspaceMoveLua` / `workspaceSwapLua` end by calling Omarchy's
-`o.workspaces.reconcile()` — guarded, only after the move succeeded. Reconcile renumbers the
-workspace into the block of the monitor it is now on (same slot when free) and puts the monitor it
-left back on a workspace of its own, which is what Omarchy's own `SUPER+SHIFT+ALT+arrow` does.
-Calling Omarchy's routine rather than reimplementing `adopt`/`settle` keeps the result identical
-to the bar's, including Omarchy's unplug bookkeeping. If reconcile is absent, stubbed or throws,
-the workspace simply stays a guest, labelled by its id.
+In per-monitor mode `workspaceMoveLua` / `workspaceSwapLua` renumber the workspace they moved,
+inside the same guarded span as the move (`Logic.adoptLua`):
+
+- **adopt** — the moved workspace is renumbered into the block of the monitor it is now on, under
+  the same slot when that id is free and the first free one otherwise. With all ten taken it keeps
+  its id and stays a guest, labelled by that id.
+- **settle** — Hyprland fills the gap a *visible* workspace leaves with any workspace it finds or
+  a fresh one under the lowest free number, which is another screen's. The monitor it left is put
+  back on the lowest workspace of its own block, or its first. Focus then goes back to the moved
+  workspace if it had it, else to the monitor that had it.
+- **Swap** between the same slot of two blocks (1 and 11, the usual case) exchanges the two ids
+  through a spare one, so each screen keeps the number it showed. Anything else is two adoptions.
+
+This mirrors what Omarchy's own `o.workspaces.move_to_monitor` does for the focused workspace
+(its `adopt` and `settle`). It deliberately calls nothing of Omarchy's:
+
+- `move_to_monitor` acts on the focused workspace only, and its helpers are file-local.
+- `o.workspaces.reconcile()` — what the first version called — is a whole-desktop pass. Traced
+  against the installed 4.5.0 module by two reviews: it sends a workspace moved into a **full**
+  block straight back; it relocates unrelated guests elsewhere on the desktop; it discards its
+  dispatch results, so nothing can be reported (ADR-0002); and a same-slot swap came out as
+  1 → 13.
+
+The block map is baked into the chunk from `blockByMon`, so the chunk reads nothing of Omarchy's
+at run time. One thing is not mirrored: Omarchy clears its private "merged from an unplugged
+monitor" record when its own move runs, and omascape cannot reach it. After omascape renumbers
+such a workspace the record points at an id that no longer exists, and Omarchy's restore skips
+it — the workspace stays where the user put it. Only a merged workspace moved into a full block
+(not renumbered) keeps a live record and returns when its monitor is plugged back in.
+
+A renumber emits `changeworkspaceid`; `Logic.lockFrameRefreshEvent` includes it, because the
+monitor showing that workspace otherwise keeps reporting the old id.
 
 ## What is not covered
 
@@ -151,7 +200,9 @@ real compositor in per-monitor mode:
 - which monitor Hyprland creates a workspace on when a window is moved to a missing id, and that
   the homing move then leaves focus and the shown workspaces alone;
 - that a floating window's second positioning lands where the drop put it;
-- `o.workspaces.reconcile()` called from a dispatched chunk, after Move and after Swap;
+- `hl.dsp.workspace.change_id` from a dispatched chunk, after Move and after Swap, including
+  the three-step exchange through a spare id, and which workspace Hyprland fills a vacated
+  monitor with (what `settle` then corrects);
 - `FileView` on a path whose directory appears later.
 
 ## Tests

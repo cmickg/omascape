@@ -238,15 +238,61 @@ TestCase {
     }
 
     // ---- Move / Swap ---------------------------------------------------------------------------
-    function test_m_move_hands_the_result_to_omarchys_reconcile_only_per_monitor() {
+    function test_m_move_and_swap_renumber_only_per_monitor() {
         start(seedPerMonitor, "eDP-1", twoBlocks, "enter", 10)
         view.moveWorkspace(1, "HDMI-A-1")
-        verify(last().indexOf("o.workspaces.reconcile") >= 0, last())
+        verify(last().indexOf("workspace.change_id") >= 0 && last().indexOf('["HDMI-A-1"] = 1') >= 0, last())
+        verify(last().indexOf("o.workspaces") < 0, "nothing of Omarchy's is called: " + last())
         view.swapWorkspace(1, "HDMI-A-1")
-        verify(last().indexOf("swap_monitors") >= 0 && last().indexOf("o.workspaces.reconcile") >= 0, last())
+        verify(last().indexOf("swap_monitors") >= 0 && last().indexOf("workspace.change_id") >= 0, last())
         view.close(); wait(50)
         start(seedGlobalLayout, null, twoBlocks, "enter", 10)
         view.moveWorkspace(6, "HDMI-A-1")
-        verify(last().indexOf("workspace.move") >= 0 && last().indexOf("reconcile") < 0, last())
+        verify(last().indexOf("workspace.move") >= 0 && last().indexOf("change_id") < 0, last())
+    }
+
+    // ---- global desktops the first detection misread (review, 2026-11-28) ----------------------
+    // Lid shut: only HDMI-A-1 (block 1 by the registry) is connected, showing global 1-10.
+    function test_g_a_lone_external_screen_showing_1_to_10_is_global() {
+        view = createTemporaryObject(overview, tc)
+        view.motion.scale = 0
+        hdmi = monitor("HDMI-A-1", 0, 1)
+        view.compositor.monitors = { values: [hdmi] }
+        view.compositor.focusedMonitor = hdmi
+        view.compositor.focusedWorkspace = { id: 1 }
+        view.compositor.workspaces = { values: [
+            wsRow(1, hdmi, [client("0xA", "alpha", 100)]), wsRow(7, hdmi, [client("0xB", "bravo", 100)]) ] }
+        view.testWorkspaces.feed(twoBlocks)
+        view.testConfig.workspaces = 10
+        view.open(); wait(400); view.compositor.commands = []
+        compare(Object.keys(view.blockByMon).length, 0)
+        compare(boxIds(), [1,2,3,4,5,6,7,8,9,10])
+        keyClick(Qt.Key_2)
+        compare(last(), 'hl.dsp.focus({ workspace = "2" })')
+    }
+    // The maintainer's layout with no window on the second screen's 1-5.
+    function test_g_a_global_layout_whose_second_screen_is_empty_is_global() {
+        view = createTemporaryObject(overview, tc)
+        view.motion.scale = 0
+        edp = monitor("eDP-1", 0, 6); hdmi = monitor("HDMI-A-1", 1920, 1)
+        view.compositor.monitors = { values: [edp, hdmi] }
+        view.compositor.focusedMonitor = hdmi
+        view.compositor.focusedWorkspace = { id: 1 }
+        view.compositor.workspaces = { values: [
+            wsRow(1, hdmi, []), wsRow(6, edp, [client("0xA", "alpha", 100)]), wsRow(7, edp, []) ] }
+        view.testWorkspaces.feed(twoBlocks)
+        view.testConfig.workspaces = 10
+        view.open(); wait(400); view.compositor.commands = []
+        compare(Object.keys(view.blockByMon).length, 0)
+        compare(boxIds(), [1,2,3,4,5,6,7,8,9,10])
+        keyClick(Qt.Key_2)
+        compare(last(), 'hl.dsp.focus({ workspace = "2" })')
+        var b = null
+        for (var i = 0; i < view.boxes.length; i++) if (view.boxes[i].workspaceId === 2) b = view.boxes[i]
+        verify(b !== null)
+        view.compositor.commands = []
+        view.submitDrop("0xA", 2, b.x + 30, b.y + 30)
+        verify(allCommands().indexOf("home workspace") < 0, allCommands())
+        verify(allCommands().indexOf("workspace.move") < 0, allCommands())
     }
 }

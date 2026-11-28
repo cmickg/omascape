@@ -431,71 +431,149 @@ case("workspace move: a refused move is reported", function()
   eq(hl.__notifications[1].text:match("move workspace failed") ~= nil, true, hl.__notifications[1].text)
 end)
 
--- WS_MOVE_PM: the same move in per-monitor mode, which then hands the result to Omarchy's own
--- reconcile (Logic.reconcileLua) so the workspace is renumbered into its new monitor's block.
-local function withOmarchy(hl, reconcile)
-  globals(hl).o = { workspaces = { reconcile = reconcile } }
+-- WS_MOVE_PM: workspace 3 → "HDMI-A-1" with eDP-1 owning block 0 and HDMI-A-1 block 1 (see
+-- lua-check.sh). After the move the chunk renumbers THAT workspace into the destination's block
+-- (Logic.adoptLua) and nothing else — it used to call Omarchy's whole-desktop reconcile, which
+-- undid a move into a full block and relocated unrelated guests.
+local function seedWs(hl, id, monitor)
+  hl.__workspaces[tostring(id)] = { id = id, monitor = { name = monitor },
+                                    fullscreen_window = nil, fullscreen_mode = 0 }
+  return hl.__workspaces[tostring(id)]
 end
-case("per-monitor workspace move: reconciles after the move, then restores the cursor", function()
-  local hl = Mock.new({ windows = tiledWindows() })
+-- Two monitors, each showing a workspace of its own; `focused` names the focused one.
+local function twoMonitors(focused)
+  local hl = Mock.new({ windows = tiledWindows(), focused_monitor = focused or "eDP-1" })
+  hl.__active_by_monitor["eDP-1"] = seedWs(hl, 1, "eDP-1")
+  hl.__active_by_monitor["HDMI-A-1"] = seedWs(hl, 11, "HDMI-A-1")
+  hl.__active_workspace = hl.__active_by_monitor[focused or "eDP-1"]
+  return hl
+end
+case("per-monitor workspace move: the workspace joins the destination's block under its slot", function()
+  local hl = twoMonitors()
+  seedWs(hl, 3, "eDP-1")
   hl.__cursor = { x = 11, y = 22 }
-  local calls, movedFirst = 0, false
-  withOmarchy(hl, function() calls = calls + 1; movedFirst = #hl.__moved == 1 end)
   run("WS_MOVE_PM", hl)
-  eq(#hl.__moved, 1); eq(calls, 1); eq(movedFirst, true, "reconcile must see the moved workspace")
+  seq(hl, { "workspace.move", "workspace.change_id", "cursor.move" })
+  eq(hl.__renumbered[1].from, 3); eq(hl.__renumbered[1].to, 13)
+  eq(hl.__workspaces["13"].monitor.name, "HDMI-A-1"); eq(hl.__workspaces["3"], nil)
   eq(hl.__cursor.x, 11); eq(hl.__cursor.y, 22)
   eq(#hl.__notifications, 0)
 end)
-case("per-monitor workspace move: a refused move is reported and never reconciled", function()
-  local hl = Mock.new({ windows = tiledWindows() })
-  local calls = 0
-  withOmarchy(hl, function() calls = calls + 1 end)
+case("per-monitor workspace move: a taken slot gives the first free one", function()
+  local hl = twoMonitors()
+  seedWs(hl, 3, "eDP-1"); seedWs(hl, 13, "HDMI-A-1")
+  run("WS_MOVE_PM", hl)
+  eq(hl.__renumbered[1].to, 12, "11 and 13 are taken")
+end)
+-- Omarchy's own move leaves it a guest here; its reconcile would send it straight back.
+case("per-monitor workspace move: into a full block it stays, as a guest under its own id", function()
+  local hl = twoMonitors()
+  seedWs(hl, 3, "eDP-1")
+  for id = 12, 20 do seedWs(hl, id, "HDMI-A-1") end
+  run("WS_MOVE_PM", hl)
+  eq(hl.__renumbered, nil); eq(#hl.__moved, 1, "moved once, never back")
+  eq(hl.__workspaces["3"].monitor.name, "HDMI-A-1"); eq(#hl.__notifications, 0)
+end)
+case("per-monitor workspace move: no other workspace is moved or renumbered", function()
+  local hl = twoMonitors()
+  seedWs(hl, 3, "eDP-1")
+  local guest = seedWs(hl, 5, "HDMI-A-1")          -- someone else's guest, left where it is
+  run("WS_MOVE_PM", hl)
+  eq(#hl.__moved, 1); eq(#hl.__renumbered, 1)
+  eq(guest.id, 5); eq(guest.monitor.name, "HDMI-A-1")
+end)
+case("per-monitor workspace move: a refused move is reported and nothing is renumbered", function()
+  local hl = twoMonitors()
+  seedWs(hl, 3, "eDP-1")
   hl.__fail_on = "workspace.move"
   run("WS_MOVE_PM", hl)
-  eq(calls, 0); eq(#hl.__notifications, 1)
+  eq(hl.__renumbered, nil); eq(#hl.__notifications, 1)
 end)
--- Reconcile is Omarchy's: absent on a machine without the module, replaced by a no-op under the
--- global-workspaces workaround, and free to change. None of that may break a move that worked.
-case("per-monitor workspace move: no Omarchy module is not an error", function()
-  local hl = Mock.new({ windows = tiledWindows() })
-  run("WS_MOVE_PM", hl)
-  eq(#hl.__moved, 1); eq(#hl.__notifications, 0)
-end)
-case("per-monitor workspace move: a throwing reconcile is logged, the move stands", function()
-  local hl = Mock.new({ windows = tiledWindows() })
+-- ADR-0002: the renumber goes through run(), so a refusal reaches the user.
+case("per-monitor workspace move: a refused renumber is reported, cursor still restored", function()
+  local hl = twoMonitors()
+  seedWs(hl, 3, "eDP-1")
   hl.__cursor = { x = 11, y = 22 }
-  withOmarchy(hl, function() error("boom") end)
+  hl.__fail_on = "workspace.change_id"
   run("WS_MOVE_PM", hl)
-  eq(#hl.__moved, 1); eq(#hl.__notifications, 0)
-  eq(table.concat(hl.__printed, "\n"):match("omascape: reconcile failed") ~= nil, true)
-  eq(hl.__cursor.x, 11, "the cursor is still restored after a failed reconcile")
+  eq(#hl.__notifications, 1)
+  eq(hl.__notifications[1].text:match("move workspace failed") ~= nil, true, hl.__notifications[1].text)
+  eq(hl.__cursor.x, 11)
 end)
-case("global workspace move never calls reconcile", function()
-  local hl = Mock.new({ windows = tiledWindows() })
-  local calls = 0
-  withOmarchy(hl, function() calls = calls + 1 end)
+-- Moving the workspace a monitor SHOWS leaves Hyprland to fill the gap with the lowest free
+-- number, which belongs to another screen's block.
+case("per-monitor workspace move: the monitor it left is put back on a workspace of its own", function()
+  local hl = twoMonitors("HDMI-A-1")
+  hl.__active_by_monitor["eDP-1"] = seedWs(hl, 3, "eDP-1")
+  seedWs(hl, 1, "eDP-1")
+  hl.__fill = { id = 12 }                           -- the compositor's pick: HDMI-A-1's block
+  run("WS_MOVE_PM", hl)
+  eq(hl.__active_by_monitor["eDP-1"].id, 1, "the lowest of its own")
+  eq(hl.__focused_monitor, "HDMI-A-1", "focus goes back to the monitor that had it")
+end)
+case("per-monitor workspace move: with none of its own left, the monitor gets its first", function()
+  local hl = twoMonitors("HDMI-A-1")
+  hl.__workspaces["1"] = nil
+  hl.__active_by_monitor["eDP-1"] = seedWs(hl, 3, "eDP-1")
+  hl.__fill = { id = 12 }
+  run("WS_MOVE_PM", hl)
+  eq(hl.__active_by_monitor["eDP-1"].id, 1); eq(hl.__workspaces["1"].monitor.name, "eDP-1")
+end)
+case("per-monitor workspace move: moving the focused workspace keeps focus on it", function()
+  local hl = twoMonitors("eDP-1")
+  hl.__active_by_monitor["eDP-1"] = seedWs(hl, 3, "eDP-1")
+  hl.__active_workspace = hl.__active_by_monitor["eDP-1"]
+  hl.__fill = { id = 12 }
+  run("WS_MOVE_PM", hl)
+  eq(hl.__active_workspace.id, 13, "the moved workspace, under its new number")
+end)
+case("per-monitor workspace move: a monitor left on one of its own is not touched", function()
+  local hl = twoMonitors()
+  seedWs(hl, 3, "eDP-1")
+  run("WS_MOVE_PM", hl)
+  eq(hl.__seen.focus, nil, "no focus dispatch at all")
+end)
+case("global workspace move renumbers nothing", function()
+  local hl = twoMonitors()
+  seedWs(hl, 3, "eDP-1")
   run("WS_MOVE", hl)
-  eq(calls, 0)
+  eq(#hl.__moved, 1); eq(hl.__renumbered, nil); eq(hl.__workspaces["3"].monitor.name, "HDMI-A-1")
 end)
-case("per-monitor workspace swap: reconciles after the swap; a refused swap does not", function()
-  local hl = Mock.new({ windows = tiledWindows(), active_by_monitor = { ["eDP-1"] = { id = 1 } } })
-  local calls = 0
-  withOmarchy(hl, function() calls = calls + 1 end)
+
+-- WS_SWAP_PM: workspace 1 on "eDP-1" ⇄ whatever "HDMI-A-1" shows, same blocks.
+case("per-monitor workspace swap: the same slot of two blocks exchanges ids", function()
+  local hl = twoMonitors()
+  local one, eleven = hl.__workspaces["1"], hl.__workspaces["11"]
   run("WS_SWAP_PM", hl)
-  eq(#hl.__swapped, 1); eq(calls, 1)
-  local stale = Mock.new({ windows = tiledWindows(), active_by_monitor = { ["eDP-1"] = { id = 2 } } })
-  local staleCalls = 0
-  withOmarchy(stale, function() staleCalls = staleCalls + 1 end)
-  run("WS_SWAP_PM", stale)
-  eq(#stale.__swapped, 0); eq(staleCalls, 0); eq(#stale.__notifications, 1)
+  eq(#hl.__swapped, 1); eq(#hl.__notifications, 0)
+  eq(one.id, 11); eq(one.monitor.name, "HDMI-A-1")
+  eq(eleven.id, 1); eq(eleven.monitor.name, "eDP-1")
+  eq(#hl.__renumbered, 3, "through one spare id")
+  for id in pairs(hl.__workspaces) do eq(tonumber(id) < 990000, true, "no workspace left on the spare id") end
+end)
+case("per-monitor workspace swap: different slots are each adopted under their own", function()
+  local hl = twoMonitors()
+  hl.__active_by_monitor["HDMI-A-1"] = seedWs(hl, 14, "HDMI-A-1")
+  local one, other = hl.__workspaces["1"], hl.__workspaces["14"]
+  run("WS_SWAP_PM", hl)
+  eq(one.id, 12, "11 exists, so the first free slot"); eq(other.id, 4)
+end)
+case("per-monitor workspace swap: a stale row is refused before anything changes", function()
+  local hl = twoMonitors()
+  hl.__active_by_monitor["eDP-1"] = seedWs(hl, 2, "eDP-1")
+  run("WS_SWAP_PM", hl)
+  eq(#hl.__swapped, 0); eq(hl.__renumbered, nil); eq(#hl.__notifications, 1)
+end)
+case("per-monitor workspace swap: a refused renumber is reported", function()
+  local hl = twoMonitors()
+  hl.__fail_on = "workspace.change_id"; hl.__fail_nth = 2
+  run("WS_SWAP_PM", hl)
+  eq(#hl.__notifications, 1)
+  eq(hl.__notifications[1].text:match("swap workspaces failed") ~= nil, true, hl.__notifications[1].text)
 end)
 
 -- JUMP: workspace 12, owned by "HDMI-A-1" (see lua-check.sh). The rule under test: a workspace
 -- that exists is focused where it is — never fetched — and only a missing one needs its owner.
-local function seedWs(hl, id, monitor)
-  hl.__workspaces[tostring(id)] = { id = id, monitor = { name = monitor },
-                                    fullscreen_window = nil, fullscreen_mode = 0 }
-end
 case("jump: an existing workspace is focused where it sits, even off its owner", function()
   local hl = Mock.new({ windows = tiledWindows() })
   seedWs(hl, 12, "eDP-1")
